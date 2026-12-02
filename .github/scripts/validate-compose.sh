@@ -3,8 +3,10 @@
 #
 # Renders every tracked Compose file with the committed placeholder values in
 # .env.example (plus a fixture of fake, digest-pinned image references) and
-# fails on errors or warnings. It never reads a real .env file, pulls or builds
-# images, starts containers, or connects to a server.
+# fails on errors or warnings. Also checks that the backend image is required
+# and that check-backend-image.sh rejects unset, moving and MongoDB images.
+# It never reads a real .env file, pulls or builds images, starts containers,
+# or connects to a server.
 #
 # Usage (from anywhere in the repository):
 #   bash .github/scripts/validate-compose.sh
@@ -113,6 +115,43 @@ for file in "${COMPOSE_FILES[@]}"; do
   done <"$PINNED_FIXTURE"
   [[ $pinned_ok -eq 1 ]] && echo "   ok: ${file}"
 done
+
+echo "== EHUB_BACKEND_IMAGE is required: without it, rendering fails and names the variable"
+grep -vE '^[[:space:]]*EHUB_BACKEND_IMAGE=' "$ENV_EXAMPLE" >"$work/no-backend-image.env"
+for file in "${COMPOSE_FILES[@]}"; do
+  if docker compose -f "$file" --env-file "$(host_path "$work/no-backend-image.env")" config --quiet 2>"$work/required.err"; then
+    fail "${file}: renders without EHUB_BACKEND_IMAGE; the backend image must have no default"
+  elif ! grep -q 'EHUB_BACKEND_IMAGE' "$work/required.err"; then
+    sed 's/^/   /' "$work/required.err"
+    fail "${file}: rendering without EHUB_BACKEND_IMAGE failed, but the error doesn't name it"
+  else
+    echo "   ok: ${file}"
+  fi
+done
+
+echo "== check-backend-image.sh accepts pinned PostgreSQL images and rejects unset, moving and MongoDB ones"
+check_image() { # expect (pass|fail), env file, optional EHUB_BACKEND_IMAGE value
+  local expect=$1 env_file=$2 value=${3:-} result=pass
+  if [[ -n $value ]]; then
+    EHUB_BACKEND_IMAGE=$value bash .github/scripts/check-backend-image.sh "$env_file" >"$work/check.out" 2>&1 || result=fail
+  else
+    bash .github/scripts/check-backend-image.sh "$env_file" >"$work/check.out" 2>&1 || result=fail
+  fi
+  if [[ $result != "$expect" ]]; then
+    sed 's/^/   /' "$work/check.out"
+    fail "check-backend-image.sh: expected ${expect} for ${value:-the value in ${env_file}}"
+    return 1
+  fi
+}
+backend_repo=ghcr.io/upri-earthquake/earthquake-hub-backend
+legacy_digest="$(grep -m1 -E '^sha256:' .github/scripts/legacy-backend-images.txt | cut -d' ' -f1)"
+image_checks_ok=1
+check_image pass "$ENV_EXAMPLE" || image_checks_ok=0
+check_image pass "$PINNED_FIXTURE" || image_checks_ok=0
+check_image fail "$work/no-backend-image.env" || image_checks_ok=0
+check_image fail "$ENV_EXAMPLE" "${backend_repo}:latest" || image_checks_ok=0
+check_image fail "$ENV_EXAMPLE" "${backend_repo}:latest@${legacy_digest}" || image_checks_ok=0
+[[ $image_checks_ok -eq 1 ]] && echo "   ok: ${ENV_EXAMPLE} and ${PINNED_FIXTURE} pass; unset, :latest and a MongoDB digest are rejected"
 
 echo "== Backend variables: ${TEST_FILE} matches ${PROD_FILE}; each migrate service matches its backend"
 if [[ -s "$work/$PROD_FILE.json" && -s "$work/$TEST_FILE.json" ]]; then

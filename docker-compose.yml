@@ -235,8 +235,9 @@ services:
         condition: service_completed_successfully
       upload-permissions:
         condition: service_completed_successfully
-    # Image input: set EHUB_BACKEND_IMAGE to a recorded image@sha256 reference to pin it (see docs/deployment-runbook.md).
-    image: "${EHUB_BACKEND_IMAGE:-ghcr.io/upri-earthquake/earthquake-hub-backend:latest}"
+    # Image input, required: EHUB_BACKEND_IMAGE is a pinned PostgreSQL backend image (image:tag@sha256:digest).
+    # No default: `:latest` is still the MongoDB backend (see docs/deployment-runbook.md, section 4).
+    image: "${EHUB_BACKEND_IMAGE:?set EHUB_BACKEND_IMAGE to a pinned PostgreSQL backend image, see docs/deployment-runbook.md section 4}"
     expose:
       - "5000"
     extra_hosts:
@@ -249,7 +250,7 @@ services:
   # It runs on every `up` and does nothing when the schema is current. Uses the backend image.
   ehub-backend-migrate:
     container_name: ehub-backend-migrate
-    image: "${EHUB_BACKEND_IMAGE:-ghcr.io/upri-earthquake/earthquake-hub-backend:latest}"
+    image: "${EHUB_BACKEND_IMAGE:?set EHUB_BACKEND_IMAGE to a pinned PostgreSQL backend image, see docs/deployment-runbook.md section 4}"
     command: ["dumb-init", "npm", "run", "db:pg:migrate"]
     environment:
       NODE_ENV: production
