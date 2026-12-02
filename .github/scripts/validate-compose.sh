@@ -3,8 +3,10 @@
 #
 # Renders every tracked Compose file with the committed placeholder values in
 # .env.example (plus a fixture of fake, digest-pinned image references) and
-# fails on errors or warnings. It never reads a real .env file, pulls or builds
-# images, starts containers, or connects to a server.
+# fails on errors or warnings. Also checks that the backend image is required
+# and that check-backend-image.sh rejects unset, moving and MongoDB images.
+# It never reads a real .env file, pulls or builds images, starts containers,
+# or connects to a server.
 #
 # Usage (from anywhere in the repository):
 #   bash .github/scripts/validate-compose.sh
@@ -114,33 +116,96 @@ for file in "${COMPOSE_FILES[@]}"; do
   [[ $pinned_ok -eq 1 ]] && echo "   ok: ${file}"
 done
 
-echo "== ${TEST_FILE} gives the backend every variable that ${PROD_FILE} does"
+echo "== EHUB_BACKEND_IMAGE is required: without it, rendering fails and names the variable"
+grep -vE '^[[:space:]]*EHUB_BACKEND_IMAGE=' "$ENV_EXAMPLE" >"$work/no-backend-image.env"
+for file in "${COMPOSE_FILES[@]}"; do
+  if docker compose -f "$file" --env-file "$(host_path "$work/no-backend-image.env")" config --quiet 2>"$work/required.err"; then
+    fail "${file}: renders without EHUB_BACKEND_IMAGE; the backend image must have no default"
+  elif ! grep -q 'EHUB_BACKEND_IMAGE' "$work/required.err"; then
+    sed 's/^/   /' "$work/required.err"
+    fail "${file}: rendering without EHUB_BACKEND_IMAGE failed, but the error doesn't name it"
+  else
+    echo "   ok: ${file}"
+  fi
+done
+
+echo "== check-backend-image.sh accepts pinned PostgreSQL images and rejects unset, moving and MongoDB ones"
+check_image() { # expect (pass|fail), env file, optional EHUB_BACKEND_IMAGE value
+  local expect=$1 env_file=$2 value=${3:-} result=pass
+  if [[ -n $value ]]; then
+    EHUB_BACKEND_IMAGE=$value bash .github/scripts/check-backend-image.sh "$env_file" >"$work/check.out" 2>&1 || result=fail
+  else
+    bash .github/scripts/check-backend-image.sh "$env_file" >"$work/check.out" 2>&1 || result=fail
+  fi
+  if [[ $result != "$expect" ]]; then
+    sed 's/^/   /' "$work/check.out"
+    fail "check-backend-image.sh: expected ${expect} for ${value:-the value in ${env_file}}"
+    return 1
+  fi
+}
+backend_repo=ghcr.io/upri-earthquake/earthquake-hub-backend
+legacy_digest="$(grep -m1 -E '^sha256:' .github/scripts/legacy-backend-images.txt | cut -d' ' -f1)"
+image_checks_ok=1
+check_image pass "$ENV_EXAMPLE" || image_checks_ok=0
+check_image pass "$PINNED_FIXTURE" || image_checks_ok=0
+check_image fail "$work/no-backend-image.env" || image_checks_ok=0
+check_image fail "$ENV_EXAMPLE" "${backend_repo}:latest" || image_checks_ok=0
+check_image fail "$ENV_EXAMPLE" "${backend_repo}:latest@${legacy_digest}" || image_checks_ok=0
+[[ $image_checks_ok -eq 1 ]] && echo "   ok: ${ENV_EXAMPLE} and ${PINNED_FIXTURE} pass; unset, :latest and a MongoDB digest are rejected"
+
+echo "== Backend variables: ${TEST_FILE} matches ${PROD_FILE}; each migrate service matches its backend"
 if [[ -s "$work/$PROD_FILE.json" && -s "$work/$TEST_FILE.json" ]]; then
   if py="$(find_python)"; then
     if "$py" - "$(host_path "$work/$PROD_FILE.json")" "$(host_path "$work/$TEST_FILE.json")" <<'PY'; then
 import json
 import sys
 
-PROD_SERVICE = "ehub-backend"
-TEST_SERVICE = "earthquake-hub-backend-dep-test"
+# file label -> (backend service, migrate service)
+SERVICES = {
+    "docker-compose.yml": ("ehub-backend", "ehub-backend-migrate"),
+    "docker-compose.dep-test.yml": ("earthquake-hub-backend-dep-test", "earthquake-hub-backend-migrate-dep-test"),
+}
+DB_KEYS = ("PG_HOST", "PG_PORT", "PG_DATABASE", "PG_USER", "PG_PASSWORD")
 
-with open(sys.argv[1], encoding="utf-8") as fh:
-    prod = json.load(fh)
-with open(sys.argv[2], encoding="utf-8") as fh:
-    test = json.load(fh)
+rendered = {}
+for label, path in zip(SERVICES, sys.argv[1:3]):
+    with open(path, encoding="utf-8") as fh:
+        rendered[label] = json.load(fh)
 
-try:
-    prod_env = set(prod["services"][PROD_SERVICE].get("environment") or {})
-    test_env = set(test["services"][TEST_SERVICE].get("environment") or {})
-except KeyError as err:
-    print(f"::error::service {err} not found; update the service names in validate-compose.sh")
+errors = []
+backend_env = {}
+for label, (backend, migrate) in SERVICES.items():
+    services = rendered[label]["services"]
+    missing_services = [name for name in (backend, migrate) if name not in services]
+    if missing_services:
+        errors.append(f"{label}: service(s) {', '.join(missing_services)} not found; update the names in validate-compose.sh")
+        continue
+    b_env = services[backend].get("environment") or {}
+    m_env = services[migrate].get("environment") or {}
+    backend_env[label] = b_env
+    for key in DB_KEYS:
+        if key not in b_env:
+            errors.append(f"{label}: {backend} does not set {key}")
+        elif b_env.get(key) != m_env.get(key):
+            errors.append(f"{label}: {migrate} must set {key} exactly as {backend} does")
+    if services[migrate].get("image") != services[backend].get("image"):
+        errors.append(f"{label}: {migrate} must use the same image as {backend}")
+    host = b_env.get("PG_HOST")
+    if host and host not in services:
+        errors.append(f"{label}: PG_HOST={host} is not a service in this file")
+
+if len(backend_env) == len(SERVICES):
+    prod_env, test_env = (set(env) for env in backend_env.values())
+    missing = sorted(prod_env - test_env)
+    if missing:
+        errors.append("backend variables in docker-compose.yml but not in docker-compose.dep-test.yml: " + ", ".join(missing))
+
+for error in errors:
+    print(f"::error::{error}")
+if errors:
     sys.exit(1)
-
-missing = sorted(prod_env - test_env)
-if missing:
-    print("::error::backend variables in docker-compose.yml but not in docker-compose.dep-test.yml: " + ", ".join(missing))
-    sys.exit(1)
-print(f"   ok: {len(prod_env)} production backend variables are also in the deployment-test file")
+print(f"   ok: {len(prod_env)} production backend variables are also in the deployment-test file;"
+      " each migrate service matches its backend's database settings and image")
 PY
       :
     else
