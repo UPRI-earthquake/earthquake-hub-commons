@@ -1,0 +1,11 @@
+# Installed by backups/install.sh.
+[Unit]
+Description=Run the Earthquake Hub restore drill monthly
+
+[Timer]
+# 03:15 on the 1st of each month, between two backup runs.
+OnCalendar=*-*-01 03:15:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target

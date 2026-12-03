@@ -1,0 +1,9 @@
+# Installed by backups/install.sh. Started by ehub-backup.timer.
+[Unit]
+Description=Earthquake Hub database backup (pg_dump of ehub-postgres)
+After=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/ehub-backup
+TimeoutStartSec=30min

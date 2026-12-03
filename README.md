@@ -15,7 +15,8 @@ This repository integrates all the essential programs necessary for hosting a ci
 Follow the instructions on Server Deployment via Docker Compose in our [documentation](https://upri-earthquake.github.io/ehub-commons).
 
 ## Deployment Configuration and Validation
-- [docs/deployment-runbook.md](docs/deployment-runbook.md): prerequisites, environment variable names, image inputs, staging isolation, health checks, troubleshooting and rollback.
+- [docs/deployment-runbook.md](docs/deployment-runbook.md): prerequisites, environment variable names, image inputs, staging isolation, health checks, troubleshooting, rollback and database backups.
+- `backups/`: scheduled PostgreSQL backups and a monthly restore drill on the Docker host. Install with `sudo ./backups/install.sh`; see [runbook section 11](docs/deployment-runbook.md#11-database-backups).
 - [docs/deployment-audit.md](docs/deployment-audit.md): current Compose/Nginx inventory, environment assumptions and open findings.
 - Pull requests run static CI (Compose rendering, `nginx -t`, script and secret checks); it never deploys. Run the same checks locally:
   - `bash .github/scripts/validate-compose.sh`

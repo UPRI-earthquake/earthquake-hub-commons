@@ -1,0 +1,9 @@
+# Installed by backups/install.sh. Started by ehub-restore-drill.timer.
+[Unit]
+Description=Earthquake Hub restore drill (restore the newest backup into a throwaway database)
+After=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/ehub-restore-drill
+TimeoutStartSec=1h

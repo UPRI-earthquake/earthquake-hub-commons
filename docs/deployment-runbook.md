@@ -19,6 +19,7 @@ Findings behind this runbook: [deployment-audit.md](deployment-audit.md). Image 
 | `wstunnel-restrictions.yaml` | Which reverse tunnels `wstunnel-server` accepts. |
 | `ringserver-configs/entrypoint.sh` | Ringserver start-up; creates `ring.conf`, `ring/` and `auth/` on first run (git-ignored). |
 | `bastion/` | Host-side tunnel scripts; the backend runs them over SSH. |
+| `backups/` | Database backup and restore-drill scripts, their systemd timers and installer (section 11). |
 | `.github/workflows/ci.yml`, `.github/scripts/` | Static validation that runs on pull requests (section 6). |
 
 Files a host may add that git ignores: `.env`, `.dep-test.env`, `https_data/nginx*.d/*.local*` (host-specific Nginx overrides), `backend-uploads/`, `bastion/ssh/`, and the certbot and ringserver runtime files.
@@ -202,11 +203,10 @@ done
 mkdir -p -m 700 ~/ehub-backups
 install -m 600 .env ~/ehub-backups/env-$(date +%Y%m%d-%H%M)   # private copy of .env
 docker compose exec -T ehub-backend npm run --silent db:pg:status   # applied migrations
-(umask 077; docker exec ehub-postgres pg_dump -U <PG_USER> -d <PG_DATABASE> -Fc \
-  > ~/ehub-backups/pg-$(date +%Y%m%d-%H%M).dump)              # database backup
+sudo ehub-backup --pre-deploy <label>                # database backup (section 11), e.g. the release version
 ```
 
-The database backup holds user accounts. Keep it with the same care as `.env`.
+The database backup holds user accounts. Keep it with the same care as `.env`. It's written to `/var/backups/ehub/pre-deploy/`, readable by root only.
 
 Also copy any `https_data/nginx.d/*.local*` override and any local edit to the tracked Nginx config, because git doesn't hold the real tunnel path secret.
 
@@ -250,8 +250,8 @@ Run these from the Commons checkout. Use `exec` on the running backend rather th
 | Migration status | `docker compose exec ehub-backend npm run db:pg:status` |
 | Undo the last migration batch | `docker compose exec ehub-backend npm run db:pg:rollback`. Only as part of an approved rollback: a `down` migration can drop tables and their data. |
 | SQL shell | `docker exec -it ehub-postgres psql -U <PG_USER> -d <PG_DATABASE>` |
-| Backup | See section 9. |
-| Restore a backup | With `ehub-backend` stopped, replace the database with an empty one and restore into it:<br>`docker exec ehub-postgres dropdb -U <PG_USER> <PG_DATABASE>`<br>`docker exec ehub-postgres createdb -U <PG_USER> <PG_DATABASE>`<br>`docker exec -i ehub-postgres pg_restore -U <PG_USER> -d <PG_DATABASE> --no-owner --exit-on-error < <file>.dump`<br>Don't restore over the existing database with `pg_restore --clean`: it only drops what the backup contains, so tables a newer migration added stay behind, and the next upgrade fails with `relation "…" already exists`. |
+| Backup | Scheduled every 30 minutes; before a change, `sudo ehub-backup --pre-deploy <label>`. See section 11. |
+| Restore a backup | Follow section 11, "Restoring". The commands: with `ehub-backend` stopped, replace the database with an empty one and restore into it:<br>`docker exec ehub-postgres dropdb -U <PG_USER> <PG_DATABASE>`<br>`docker exec ehub-postgres createdb -U <PG_USER> <PG_DATABASE>`<br>`docker exec -i ehub-postgres pg_restore -U <PG_USER> -d <PG_DATABASE> --no-owner --exit-on-error < <file>.dump`<br>Don't restore over the existing database with `pg_restore --clean`: it only drops what the backup contains, so tables a newer migration added stay behind, and the next upgrade fails with `relation "…" already exists`. |
 | Test data (**deployment test only**) | `docker compose -f docker-compose.dep-test.yml exec -e NODE_ENV=development earthquake-hub-backend-dep-test node scripts/seed-dev-data.js`. It adds test accounts with a known password, so **never** run it on production. The script refuses `NODE_ENV=production`; the override is only for test stacks. |
 
 `deploymentTesting/mongodb/import_data.sh` loads test data into MongoDB only; it doesn't apply to the PostgreSQL backend.
@@ -271,18 +271,14 @@ The API is down from step 2 until step 5 passes, so plan a maintenance window. T
    ```
 
 2. **Stop writes.** `docker compose stop ehub-backend`. The backend is the only service that writes to `ehub-postgres`, and its scheduled jobs run inside it, so nothing writes to the database after this.
-3. **Back up, then prove the backup restores.** Take the backup with no writes in flight, and restore it into a scratch database:
+3. **Back up, then prove the backup restores.** Take the backup with no writes in flight, and restore it into a throwaway database (section 11):
 
    ```bash
-   backup=~/ehub-backups/pg-$(date +%Y%m%d-%H%M).dump
-   (umask 077; docker exec ehub-postgres pg_dump -U <PG_USER> -d <PG_DATABASE> -Fc > "$backup")
-   docker exec ehub-postgres createdb -U <PG_USER> ehub_restore_check
-   docker exec -i ehub-postgres pg_restore -U <PG_USER> -d ehub_restore_check --no-owner --exit-on-error < "$backup" \
-     && echo "backup restores"
-   docker exec ehub-postgres dropdb -U <PG_USER> ehub_restore_check
+   sudo ehub-backup --pre-deploy <candidate version>
+   sudo ehub-restore-drill --pre-deploy
    ```
 
-   Continue only if it prints `backup restores`. Otherwise start the old backend again (`docker compose up -d ehub-backend`) and find out why first.
+   Continue only if the drill ends with `Restore drill passed`. With the backend stopped, its restored and live row counts should match exactly. Otherwise start the old backend again (`docker compose up -d ehub-backend`) and find out why first. "The step 3 backup" below is the newest file in `/var/backups/ehub/pre-deploy/`.
 4. **Migrate with the candidate, on its own.**
 
    ```bash
@@ -307,3 +303,80 @@ Production data is still in MongoDB. Copying it into PostgreSQL is a separate, a
 - The `mongodb` service stays in the Compose files under the `legacy-mongodb` profile. It doesn't start by default, and the backend doesn't depend on it. For the copy: `docker compose --profile legacy-mongodb up -d mongodb`.
 - Keep `earthquake-hub-mongodb-data`. It's the source for the copy and for rolling back to the MongoDB backend.
 - Removing the service and the volume is a later change, after the move is verified.
+
+## 11. Database backups
+
+Scheduled `pg_dump` backups of `ehub-postgres` to the Docker host's disk, and a monthly drill that proves the newest backup restores. The scripts, systemd units and installer are in `backups/`.
+
+**Every copy is on this host.** These backups cover bad migrations, accidental deletes and a damaged database. They don't cover losing the host or its disk; an off-host copy is a separate follow-up.
+
+### What runs
+
+| Timer | When | Runs | What it does |
+| --- | --- | --- | --- |
+| `ehub-backup.timer` | Every 30 minutes, at :00 and :30. A run missed while the host was off happens at boot. | `ehub-backup` | `pg_dump` inside `ehub-postgres`, checks the file reads back with `pg_restore --list`, keeps it, deletes the oldest files past the retention settings. |
+| `ehub-restore-drill.timer` | 03:15 on the 1st of each month | `ehub-restore-drill` | Restores the newest dump into a throwaway container and checks it (below). |
+
+### Where the files are
+
+```
+/var/backups/ehub/                     root only (mode 700)
+├── recent/       ehub-20261203T023000Z.dump         every run; newest 96 kept (2 days)
+├── daily/        ehub-20261203.dump                 first dump of each day; newest 14 kept
+├── weekly/       ehub-2026-W49.dump                 first dump of each week; newest 8 kept
+└── pre-deploy/   ehub-20261203T143000Z-v1.4.0.dump  ehub-backup --pre-deploy; newest 10 kept
+```
+
+Times in file names are UTC. `daily/` and `weekly/` files are hard links to a `recent/` file, so they use no extra space until that file is deleted. The folder, the counts and the container name are set in `/etc/ehub-backup/backup.env` ([`backups/backup.env.example`](../backups/backup.env.example)). The dumps hold user accounts (emails and password hashes): keep them with the same care as `.env`.
+
+### Installing (once per host)
+
+1. From the commons checkout the stack runs from: `sudo ./backups/install.sh`. It creates `/etc/ehub-backup/backup.env` and the backup folder, links `/usr/local/sbin/ehub-backup` and `/usr/local/sbin/ehub-restore-drill` to the scripts in the checkout, and starts both timers. Running it again is safe and keeps an edited `backup.env`.
+2. Review `/etc/ehub-backup/backup.env`. On the deployment-test stack, set `EHUB_PG_CONTAINER=ehub-postgres-dep-test`.
+3. **Alerts.** Create two checks in an uptime monitor that alerts when expected pings stop (for example Healthchecks), and put their ping URLs in `backup.env`:
+   - `EHUB_BACKUP_PING_URL`: every 30 minutes, with a 30-minute grace period.
+   - `EHUB_DRILL_PING_URL`: cron `15 3 1 * *` in the host's time zone, with a one-day grace period.
+
+   A ping is sent only after a successful run, so the monitor also alerts when the timer stops or the host is down. Keep the URLs out of tickets and chat: anyone who has one can mark the check as passing.
+4. Take the first backup and drill it: `sudo ehub-backup`, then `sudo ehub-restore-drill`. Check the next runs with `systemctl list-timers 'ehub-*'`.
+
+The commands are links into the checkout, so a `git pull` there updates them. After moving the checkout, run `install.sh` again. To remove the timers and commands: `sudo ./backups/install.sh --uninstall`. It keeps the backups and `backup.env`.
+
+### Before a deploy or other risky change
+
+```bash
+sudo ehub-backup --pre-deploy <label>    # for example the release version: --pre-deploy v1.4.0
+```
+
+Section 9 ("Before any change") and [Upgrading the backend image](#upgrading-the-backend-image) use this. Pre-deploy runs don't ping the monitor and aren't copied to `daily/` or `weekly/`.
+
+### Checking
+
+| Task | Command |
+| --- | --- |
+| Last backup and its result | `systemctl status ehub-backup.service`, or `journalctl -u ehub-backup.service -n 20` |
+| Next runs | `systemctl list-timers 'ehub-*'` |
+| The files | `sudo ls -lh /var/backups/ehub/*/` |
+| Last drill | `journalctl -u ehub-restore-drill.service -n 60` |
+
+### Restoring
+
+1. **Choose the dump.** For a damaged database, the newest in `recent/`. For a bad migration or a mistaken delete, the newest from before it: file names give the UTC time, and `pre-deploy/` has the one taken before the last deploy. If you're unsure, check it first with `sudo ehub-restore-drill <file>`.
+2. **Stop the backup timer**, so a half-restored database isn't backed up, and the dump you chose isn't deleted while you work: `sudo systemctl stop ehub-backup.timer`.
+3. **Stop writes:** `docker compose stop ehub-backend`.
+4. **Restore into an empty database** with the commands in section 10, Operations, "Restore a backup".
+5. **Start the backend:** `docker compose up -d ehub-backend`. The migrate service runs first and applies any migrations the dump is older than. To go back to the schema the dump has, set `EHUB_BACKEND_IMAGE` to the image from that time first (section 9).
+6. **Check** with section 7, then start the timer again and take a fresh backup: `sudo systemctl start ehub-backup.timer` and `sudo ehub-backup`.
+
+Restoring discards everything written after the dump was taken.
+
+### Restore drill
+
+`ehub-restore-drill` restores a dump into a throwaway container running the same image as `ehub-postgres`, with no network, then removes the container. It only reads the live database, to compare row counts. It passes when:
+
+- `pg_restore` finishes without errors;
+- `knex_migrations` has rows. A newest migration that differs from the live database's is reported, not failed: a deploy since the dump is the usual reason;
+- every table in the live database exists in the restored copy, and no table with 10 or more live rows is empty in it. Smaller differences are normal, because the live database has moved on since the dump;
+- with no file given, the newest dump in `recent/` is less than 24 hours old. If it's older, scheduled backups have stopped.
+
+Run it by hand at any time: `sudo ehub-restore-drill` (newest in `recent/`), `sudo ehub-restore-drill --pre-deploy` (newest in `pre-deploy/`), or `sudo ehub-restore-drill <file>`. On a failure, its output in the journal shows the step and the tables involved.

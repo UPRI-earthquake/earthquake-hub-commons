@@ -1,0 +1,12 @@
+# Installed by backups/install.sh.
+[Unit]
+Description=Back up the Earthquake Hub database every 30 minutes
+
+[Timer]
+OnCalendar=*:00/30
+# Run at boot if a run was missed while the host was off.
+Persistent=true
+AccuracySec=1min
+
+[Install]
+WantedBy=timers.target

@@ -2,7 +2,7 @@
 # Static checks for Earthquake Hub Commons scripts and config files. Read-only.
 #
 #   1. Tracked text files use LF line endings in the repository.
-#   2. Scripts that Compose or the backend run directly are executable in git.
+#   2. Scripts that Compose, the backend or systemd run directly are executable in git.
 #   3. Shell scripts parse (bash -n) and pass shellcheck.
 #   4. Python scripts parse.
 #   5. YAML files that are not Compose files parse.
@@ -18,9 +18,9 @@ cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 
 # Scripts on the deployment path are held to shellcheck warnings; the others
 # to errors only (their existing warnings are listed in docs/deployment-audit.md).
-STRICT_PATHS='^(bastion|ringserver-configs|\.github/scripts)/'
-# Run directly by Compose (entrypoint) or by the backend over SSH.
-EXECUTABLE_PATHS='^(bastion|ringserver-configs)/.*\.sh$'
+STRICT_PATHS='^(backups|bastion|ringserver-configs|\.github/scripts)/'
+# Run directly by Compose (entrypoint), by the backend over SSH, or by systemd (backups).
+EXECUTABLE_PATHS='^(backups|bastion|ringserver-configs)/.*\.sh$'
 SHELLCHECK_IMAGE="${SHELLCHECK_IMAGE:-koalaman/shellcheck:stable}"
 
 failures=0
@@ -65,7 +65,7 @@ else
   echo "   ok"
 fi
 
-echo "== Executable bit: scripts run directly by Compose or the backend"
+echo "== Executable bit: scripts run directly by Compose, the backend or systemd"
 not_exec="$(git ls-files -s | awk '$1 != "100755" { print $4 }' | grep -E "$EXECUTABLE_PATHS" || true)"
 if [[ -n $not_exec ]]; then
   while read -r path; do fail "${path} is not executable in git; run: git update-index --chmod=+x ${path}"; done <<<"$not_exec"
