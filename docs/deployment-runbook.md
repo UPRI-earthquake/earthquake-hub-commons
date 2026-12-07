@@ -274,15 +274,20 @@ The API is down from step 2 until step 5 passes, so plan a maintenance window. T
 3. **Back up, then prove the backup restores.** Take the backup with no writes in flight, and restore it into a scratch database:
 
    ```bash
-   backup=~/ehub-backups/pg-$(date +%Y%m%d-%H%M).dump
-   (umask 077; docker exec ehub-postgres pg_dump -U <PG_USER> -d <PG_DATABASE> -Fc > "$backup")
-   docker exec ehub-postgres createdb -U <PG_USER> ehub_restore_check
-   docker exec -i ehub-postgres pg_restore -U <PG_USER> -d ehub_restore_check --no-owner --exit-on-error < "$backup" \
-     && echo "backup restores"
-   docker exec ehub-postgres dropdb -U <PG_USER> ehub_restore_check
+   (
+     set -e
+     umask 077
+     backup=$(mktemp ~/ehub-backups/pg-XXXXXXXX.dump)
+     scratch=ehub_restore_check_$$
+     docker exec ehub-postgres pg_dump -U <PG_USER> -d <PG_DATABASE> -Fc > "$backup"
+     docker exec ehub-postgres createdb -U <PG_USER> "$scratch"
+     docker exec -i ehub-postgres pg_restore -U <PG_USER> -d "$scratch" --no-owner --exit-on-error < "$backup"
+     docker exec ehub-postgres dropdb -U <PG_USER> "$scratch"
+     echo "Verified backup: $backup"
+   )
    ```
 
-   Continue only if it prints `backup restores`. Otherwise start the old backend again (`docker compose up -d ehub-backend`) and find out why first.
+   Continue to step 4 only after the command succeeds and prints the verified backup path. On failure, leave the backend stopped and investigate before retrying this step. The candidate image is already selected, so starting the backend here could run the candidate migrations without a verified backup.
 4. **Migrate with the candidate, on its own.**
 
    ```bash
