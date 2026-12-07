@@ -190,6 +190,10 @@ for label, (backend, migrate) in SERVICES.items():
             errors.append(f"{label}: {migrate} must set {key} exactly as {backend} does")
     if services[migrate].get("image") != services[backend].get("image"):
         errors.append(f"{label}: {migrate} must use the same image as {backend}")
+    health = services[backend].get("healthcheck") or {}
+    probe = health.get("test") or []
+    if health.get("disable") or not any("http://127.0.0.1:5000/ready" in arg for arg in probe):
+        errors.append(f"{label}: {backend} must check the local readiness endpoint")
     host = b_env.get("PG_HOST")
     if host and host not in services:
         errors.append(f"{label}: PG_HOST={host} is not a service in this file")

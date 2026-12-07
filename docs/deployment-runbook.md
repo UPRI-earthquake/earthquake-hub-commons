@@ -75,10 +75,10 @@ Each GHCR image is set from the environment.
 | `EHUB_FRONTEND_IMAGE` | `ehub-frontend` / `earthquake-hub-frontend-dep-test` | `ghcr.io/upri-earthquake/earthquake-hub-frontend:latest` |
 | `EHUB_RINGSERVER_IMAGE` | `ringserver` / `ringserver-dep-test` | `ghcr.io/upri-earthquake/receiver-ringserver:latest` |
 
-**The backend image is required because this configuration runs the PostgreSQL backend.** The backend's `:latest` tag is still the MongoDB backend, which this configuration can't run, so there is no default to fall back on. Set `EHUB_BACKEND_IMAGE` to a PostgreSQL backend image from the release record. The first one is backend PR #64's merge commit `1a06910`:
+**The backend image is required because this configuration runs the PostgreSQL backend.** The backend's `:latest` tag is still the MongoDB backend, which this configuration can't run, so there is no default to fall back on. Set `EHUB_BACKEND_IMAGE` to a PostgreSQL backend image from the release record. The health check requires an image with `GET /ready`, such as backend commit `bd72274`:
 
 ```dotenv
-EHUB_BACKEND_IMAGE=ghcr.io/upri-earthquake/earthquake-hub-backend:sha-1a0691032b44f2e659e148909d635a536420e082@sha256:f7723c186e563d2560faa9ebb5c64668b26209aaa11944cf7a302be2790cd4c6
+EHUB_BACKEND_IMAGE=ghcr.io/upri-earthquake/earthquake-hub-backend:sha-bd72274793e67f335291a35c913ae57a4c240c69@sha256:b974836cfec46bebbe942a4ec28b83d99223df29243ff3b52fe240179b6636c5
 ```
 
 Before deploying, check the value: `bash .github/scripts/check-backend-image.sh` (reads `.env`, or pass another file). It fails if the value is unset, not pinned by digest, or one of the MongoDB backend images listed in `.github/scripts/legacy-backend-images.txt`. An image it doesn't know is caught at start-up instead: a backend without PostgreSQL migrations fails the migrate step, so it never starts.
@@ -144,22 +144,22 @@ docker exec nginx-proxy nginx -t
 
 ## 7. Expected health checks
 
-Only `ehub-postgres` defines a health check, so check the rest by hand after any change. Replace `<site>` with the site name, and `<PG_USER>` and `<PG_DATABASE>` with the values in `.env`.
+Compose checks PostgreSQL connectivity and backend readiness. Run the following checks after each staging deployment or upgrade. Replace `<site>` with the site name, and `<PG_USER>` and `<PG_DATABASE>` with the values in `.env`.
 
 | Service | Check | Expected |
 | --- | --- | --- |
-| All | `docker compose ps -a` | Long-running services `running`; `ehub-postgres` `(healthy)`. `upload-permissions` and `ehub-backend-migrate` exited with code 0. `certbot` exits, because it only runs on demand. |
+| All | `docker compose ps -a` | Long-running services `running`; `ehub-postgres` and `ehub-backend` `(healthy)`. `upload-permissions` and `ehub-backend-migrate` exited with code 0. `certbot` exits, because it only runs on demand. |
 | `ehub-postgres` | `docker exec ehub-postgres pg_isready -h 127.0.0.1 -U <PG_USER> -d <PG_DATABASE>` | `accepting connections` |
 | `ehub-backend-migrate` | `docker logs ehub-backend-migrate` | `Batch N run: …` after an upgrade, or `Already up to date` |
 | `nginx-proxy` | `docker exec nginx-proxy nginx -t`, then `curl -sI https://<site>/robots.txt` | "syntax is ok", then HTTP 200 |
 | `ehub-frontend` | `curl -s -o /dev/null -w '%{http_code}\n' https://<site>/` | `200` |
-| `ehub-backend` | `curl -s https://<site>/api/`, and `docker logs --tail 50 ehub-backend` | `{"version":"1.0"}`; the log shows "Connected to PostgreSQL … at ehub-postgres:5432/…", "Production backend listening at …" and no start-up error |
+| `ehub-backend` | `curl -fsS https://<site>/api/ready` | HTTP 200 with `ready: true` and `database`, `migrations`, and `schema` all `ok` |
 | `ringserver` | `curl -s https://<site>/ringserver/id` | The ringserver ID text |
 | `wstunnel-server` | `bastion-tunnel CHECK_WSTUNNEL --compose-dir <commons> --remote-port <port>` | See the [README](../README.md#wstunnel-troubleshooting-map); a plain HTTP request to port 7001 returns 400, as expected |
 | FDSN web service (host) | `curl -s https://<site>/fdsnws/event/1/version` | A version string |
 | `geoserve-ws`, `geoserve-db` | `docker compose ps` and the backend log | `running`; no geoserve errors in the backend log |
 
-`GET /api/` answers even when the database is down: the backend logs the connection error and keeps running. Check `ehub-postgres` and the "Connected to PostgreSQL" log line separately.
+A 503 from `/api/ready` identifies a database, migration, or schema problem. Inspect the response and `docker compose logs --tail 50 ehub-backend` before accepting the deployment.
 
 ## 8. Troubleshooting
 
@@ -291,7 +291,7 @@ The API is down from step 2 until step 5 passes, so plan a maintenance window. T
    ```
 
    It prints the migrations it applied (`Batch N run: …`), or `Already up to date`, and must exit with `0`. If it doesn't, go to "If a step fails". The backend is still stopped, so nothing has run against the partly changed schema.
-5. **Start the backend and check it.** `docker compose up -d ehub-backend`. The migrate service runs again first and changes nothing. Then run section 7's checks for `ehub-postgres`, `ehub-backend-migrate` and `ehub-backend`, plus a request that reads the database: `curl -s -o /dev/null -w '%{http_code}\n' https://<site>/api/device/all` returns `200`. `GET /api/` isn't enough, because it answers without the database (section 7).
+5. **Start the backend and check it.** Run `docker compose up -d ehub-backend` and verify the database, migration exit code, backend health, and proxied `/api/ready` response in section 7.
 6. **Record** the new image reference, the backup file and the result with the release.
 
 **If a step fails**

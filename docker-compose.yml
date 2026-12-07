@@ -238,6 +238,19 @@ services:
     # Image input, required: EHUB_BACKEND_IMAGE is a pinned PostgreSQL backend image (image:tag@sha256:digest).
     # No default: `:latest` is still the MongoDB backend (see docs/deployment-runbook.md, section 4).
     image: "${EHUB_BACKEND_IMAGE:?set EHUB_BACKEND_IMAGE to a pinned PostgreSQL backend image, see docs/deployment-runbook.md section 4}"
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - >-
+          fetch('http://127.0.0.1:5000/ready')
+          .then(response => process.exit(response.status === 200 ? 0 : 1))
+          .catch(() => process.exit(1))
+      interval: 10s
+      timeout: 6s
+      retries: 3
+      start_period: 15s
     expose:
       - "5000"
     extra_hosts:
