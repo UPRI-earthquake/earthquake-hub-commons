@@ -3,8 +3,7 @@
 #
 # Renders every tracked Compose file with the committed placeholder values in
 # .env.example (plus a fixture of fake, digest-pinned image references) and
-# fails on errors or warnings. Also checks that the backend image is required
-# and that check-backend-image.sh rejects unset, moving and MongoDB images.
+# fails on errors or warnings. Covers shared tags, overrides and release pins.
 # It never reads a real .env file, pulls or builds images, starts containers,
 # or connects to a server.
 #
@@ -73,8 +72,10 @@ done
 [[ $missing -eq 0 ]] && echo "   ok: ${#names[@]} variables"
 
 for file in "${COMPOSE_FILES[@]}"; do
-  echo "== ${file}: render with ${ENV_EXAMPLE}"
-  if docker compose -f "$file" --env-file "$ENV_EXAMPLE" config --format json >"$work/$file.json" 2>"$work/$file.err"; then
+  app_tag=
+  [[ $file == "$PROD_FILE" ]] && app_tag=staging
+  echo "== ${file}: render with ${ENV_EXAMPLE} (app tag: ${app_tag:-default})"
+  if EHUB_APP_TAG=$app_tag docker compose -f "$file" --env-file "$ENV_EXAMPLE" config --format json >"$work/$file.json" 2>"$work/$file.err"; then
     if grep -qiE 'level=warn|^WARN' "$work/$file.err"; then
       sed 's/^/   /' "$work/$file.err"
       fail "${file}: Compose printed warnings (usually a variable that ${ENV_EXAMPLE} does not set)"
@@ -94,7 +95,7 @@ for file in "${COMPOSE_FILES[@]}"; do
     if is_moving_ref "$image"; then
       echo "::notice::${file}: default image '${image}' is a moving tag; pin it per environment (docs/deployment-runbook.md, Image inputs)"
     fi
-  done < <(docker compose -f "$file" --env-file "$ENV_EXAMPLE" config --images 2>/dev/null)
+  done < <(EHUB_APP_TAG=$app_tag docker compose -f "$file" --env-file "$ENV_EXAMPLE" config --images 2>/dev/null)
 done
 
 echo "== Image inputs: the pinned references in ${PINNED_FIXTURE} replace the defaults"
@@ -116,17 +117,33 @@ for file in "${COMPOSE_FILES[@]}"; do
   [[ $pinned_ok -eq 1 ]] && echo "   ok: ${file}"
 done
 
-echo "== EHUB_BACKEND_IMAGE is required: without it, rendering fails and names the variable"
-grep -vE '^[[:space:]]*EHUB_BACKEND_IMAGE=' "$ENV_EXAMPLE" >"$work/no-backend-image.env"
+echo "== Application tag and component override precedence"
+backend_repo=ghcr.io/upri-earthquake/earthquake-hub-backend
+frontend_repo=ghcr.io/upri-earthquake/earthquake-hub-frontend
+
+check_selection() {
+  local file=$1 expected_backend=$2 expected_frontend=$3
+  shift 3
+  local images expected
+  images="$(env "$@" docker compose -f "$file" --env-file "$ENV_EXAMPLE" config --images)" || {
+    fail "${file}: could not render image selection"; return
+  }
+  for expected in "$expected_backend" "$expected_frontend"; do
+    grep -qxF "$expected" <<<"$images" || fail "${file}: missing expected image $expected"
+  done
+}
+
+if docker compose -f "$PROD_FILE" --env-file "$ENV_EXAMPLE" config --quiet 2>"$work/required.err"; then
+  fail "Standard Compose must require a shared tag or a backend image"
+elif ! grep -q 'ehub-backend' "$work/required.err"; then
+  fail "Unexpected error rendering standard Compose without a backend selection"
+fi
+check_selection "$TEST_FILE" "$backend_repo:dev" "$frontend_repo:dev"
+check_selection "$PROD_FILE" "$backend_repo:v1" "$frontend_repo:latest" "EHUB_BACKEND_IMAGE=$backend_repo:v1"
 for file in "${COMPOSE_FILES[@]}"; do
-  if docker compose -f "$file" --env-file "$(host_path "$work/no-backend-image.env")" config --quiet 2>"$work/required.err"; then
-    fail "${file}: renders without EHUB_BACKEND_IMAGE; the backend image must have no default"
-  elif ! grep -q 'EHUB_BACKEND_IMAGE' "$work/required.err"; then
-    sed 's/^/   /' "$work/required.err"
-    fail "${file}: rendering without EHUB_BACKEND_IMAGE failed, but the error doesn't name it"
-  else
-    echo "   ok: ${file}"
-  fi
+  check_selection "$file" "$backend_repo:staging" "$frontend_repo:staging" EHUB_APP_TAG=staging
+  check_selection "$file" "$backend_repo:staging" "$frontend_repo:v2" EHUB_APP_TAG=staging "EHUB_FRONTEND_IMAGE=$frontend_repo:v2"
+  check_selection "$file" "$backend_repo:v1" "$frontend_repo:staging" EHUB_APP_TAG=staging "EHUB_BACKEND_IMAGE=$backend_repo:v1"
 done
 
 echo "== check-backend-image.sh accepts pinned PostgreSQL images and rejects unset, moving and MongoDB ones"
@@ -143,15 +160,19 @@ check_image() { # expect (pass|fail), env file, optional EHUB_BACKEND_IMAGE valu
     return 1
   fi
 }
-backend_repo=ghcr.io/upri-earthquake/earthquake-hub-backend
 legacy_digest="$(grep -m1 -E '^sha256:' .github/scripts/legacy-backend-images.txt | cut -d' ' -f1)"
 image_checks_ok=1
-check_image pass "$ENV_EXAMPLE" || image_checks_ok=0
+check_image fail "$ENV_EXAMPLE" || image_checks_ok=0
 check_image pass "$PINNED_FIXTURE" || image_checks_ok=0
-check_image fail "$work/no-backend-image.env" || image_checks_ok=0
 check_image fail "$ENV_EXAMPLE" "${backend_repo}:latest" || image_checks_ok=0
 check_image fail "$ENV_EXAMPLE" "${backend_repo}:latest@${legacy_digest}" || image_checks_ok=0
-[[ $image_checks_ok -eq 1 ]] && echo "   ok: ${ENV_EXAMPLE} and ${PINNED_FIXTURE} pass; unset, :latest and a MongoDB digest are rejected"
+# Pinned overrides exercise the Compose preflight without registry access.
+pinned_backend="$(sed -n 's/^EHUB_BACKEND_IMAGE=//p' "$PINNED_FIXTURE")"
+for file in "${COMPOSE_FILES[@]}"; do
+  EHUB_BACKEND_IMAGE="$pinned_backend" bash .github/scripts/check-backend-image.sh --compose "$file" "$ENV_EXAMPLE" ||
+    fail "${file}: Compose preflight rejected the pinned fixture"
+done
+[[ $image_checks_ok -eq 1 ]] && echo "   ok: fixture passes; unset, :latest and a MongoDB digest are rejected"
 
 echo "== Backend variables: ${TEST_FILE} matches ${PROD_FILE}; each migrate service matches its backend"
 if [[ -s "$work/$PROD_FILE.json" && -s "$work/$TEST_FILE.json" ]]; then

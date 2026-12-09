@@ -1,26 +1,35 @@
 #!/usr/bin/env bash
-# Pre-deployment check of EHUB_BACKEND_IMAGE, the backend image this Commons
-# revision runs. It must be a pinned PostgreSQL backend image:
-#   - set (Compose also refuses to start without it);
-#   - pinned by digest: <image>:<tag>@sha256:<64 hex>, so it can't move;
-#   - not a backend built before the move to PostgreSQL. Those images still
-#     expect MongoDB; their digests are in legacy-backend-images.txt.
-# A digest that passes is checked again at start-up: the migrate service fails,
-# and the backend doesn't start, if the image has no PostgreSQL migrations.
-#
-# It only reads text: it doesn't pull images or contact a registry.
-#
-# Usage:
-#   bash .github/scripts/check-backend-image.sh [ENV_FILE]   # default: the checkout's .env
-# EHUB_BACKEND_IMAGE set in the shell is checked instead of the file's value,
-# as Compose would use it.
+# Release checks use a pinned backend reference and run offline.
+#   check-backend-image.sh [ENV_FILE]
+# To check the effective backend of a stack, resolve its tag on the registry.
+#   check-backend-image.sh --compose docker-compose.yml [ENV_FILE]
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 LEGACY_LIST="${repo_root}/.github/scripts/legacy-backend-images.txt"
-env_file=${1:-${repo_root}/.env} # an argument is relative to where you run the script
+compose_file=
+if [[ ${1:-} == --compose ]]; then
+  compose_file=${2:?provide the standard or dep-test Compose file}
+  shift 2
+fi
+env_file=${1:-${repo_root}/.env}
 
-if [[ -n ${EHUB_BACKEND_IMAGE:-} ]]; then
+if [[ -n $compose_file ]]; then
+  case ${compose_file##*/} in
+    docker-compose.yml) service=ehub-backend ;;
+    docker-compose.dep-test.yml)
+      service=earthquake-hub-backend-dep-test
+      env_file=${1:-${repo_root}/.dep-test.env} ;;
+    *) echo "Unknown Commons Compose file: ${compose_file}" >&2; exit 1 ;;
+  esac
+  ref="$(docker compose --env-file "$env_file" -f "$compose_file" config --format json "$service" |
+    python3 -c 'import json, sys; print(json.load(sys.stdin)["services"][sys.argv[1]]["image"])' "$service")"
+  value_from=$compose_file
+  if [[ $ref != *@* ]]; then
+    digest="$(docker buildx imagetools inspect "$ref" | awk '/^Digest:/ {print $2}')"
+    ref="${ref}@${digest}"
+  fi
+elif [[ -n ${EHUB_BACKEND_IMAGE:-} ]]; then
   ref=$EHUB_BACKEND_IMAGE
   value_from="the shell environment"
 elif [[ -f $env_file ]]; then

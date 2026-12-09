@@ -35,7 +35,7 @@ On the Docker host, before the first `docker compose up`:
 6. SeisComP's FDSN web service listens on the host at port 8080. Nginx proxies `/fdsnws/` to `host.docker.internal:8080`.
 7. A TLS certificate exists for the site name in the Nginx config, under `https_data/certbot/conf/live/<domain>/`. Nginx doesn't start without it.
 8. The bastion host setup is done: `sudo ./bastion/setup-host.sh` (see the [README](../README.md#reverse-ssh-bastion-registry)).
-9. `.env` is filled in from `.env.example` (section 3), including `EHUB_BACKEND_IMAGE`, the pinned PostgreSQL backend image (section 4). `bash .github/scripts/check-backend-image.sh` passes.
+9. `.env` is filled in from `.env.example` (section 3), including the image selection and preflight in section 4.
 
 ## 3. Environment variables
 
@@ -43,7 +43,7 @@ On the Docker host, before the first `docker compose up`:
 
 | Group | Variables | Notes |
 | --- | --- | --- |
-| Image inputs | `EHUB_BACKEND_IMAGE` (**required**); optional `EHUB_FRONTEND_IMAGE`, `EHUB_RINGSERVER_IMAGE` | See section 4. |
+| Image inputs | `EHUB_APP_TAG`, `EHUB_BACKEND_IMAGE`, `EHUB_FRONTEND_IMAGE`, `EHUB_RINGSERVER_IMAGE` | See section 4. |
 | Backend database | `PG_DATABASE`, `PG_USER`, `PG_PASSWORD` (**secret**); optional `JOB_LOCK_CLEANUP_ENABLED`, `JOB_LOCK_CLEANUP_INTERVAL_MIN` | `ehub-postgres` creates the database and user from these on the first start of an empty volume only (section 10). The Compose files set `PG_HOST` and `PG_PORT` themselves. |
 | Reverse geolocation | `GEOSERVE_HOST`, `GEOSERVE_PORT`, `TZ` | |
 | Event enrichment | `FDSNWS_DATASELECT_URL`, `FDSNWS_NETWORK`, `FDSNWS_LOCATION`, `FDSNWS_CHANNEL`, `FDSNWS_WINDOW_SECONDS`, `ONLINE_STATION_REFINEMENT_DELAY_MS`, `RECORDING_AVAILABILITY_GRACE_PERIOD_MS`, `RECORDING_AVAILABILITY_RETRY_DELAY_MS`, `RECORDING_AVAILABILITY_MAX_ATTEMPTS`, `EVENT_SOURCE_CATALOG`, `EVENT_SOURCE_SERVER`, `EVENT_SOURCE_SEISCOMP_VERSION`, `ENRICHMENT_CRON`, `ENRICHMENT_MIN_AGE_HOURS`, `MAX_ENRICHMENT_ATTEMPTS`, `ENRICHMENT_BATCH_SIZE`, `ENRICHMENT_RUN_ON_STARTUP`, `ENRICHMENT_STARTUP_DELAY_MS`, `ENRICHMENT_LOCK_TTL_MS`, `USGS_REQUEST_TIMEOUT_MS`, `PUPPETEER_EXECUTABLE_PATH` | |
@@ -67,34 +67,27 @@ Variables exported in your shell override `.env`. Run Compose from a clean shell
 
 ## 4. Image inputs
 
-Each GHCR image is set from the environment.
+Set `EHUB_APP_TAG=staging` in the staging host's `.env` after promoting both application images. A nonempty `EHUB_BACKEND_IMAGE` or `EHUB_FRONTEND_IMAGE` takes precedence for that component. Clear any old component pins if both should follow the shared tag. Shell exports also take precedence over env-file assignments.
 
-| Variable | Service | When unset |
+| Component | Standard Compose without an override or shared tag | Dep-test without an override or shared tag |
 | --- | --- | --- |
-| `EHUB_BACKEND_IMAGE` | `ehub-backend` and `ehub-backend-migrate` / `earthquake-hub-backend-dep-test` and `earthquake-hub-backend-migrate-dep-test` | **Required: no default.** Compose stops with `required variable EHUB_BACKEND_IMAGE is missing a value`. |
-| `EHUB_FRONTEND_IMAGE` | `ehub-frontend` / `earthquake-hub-frontend-dep-test` | `ghcr.io/upri-earthquake/earthquake-hub-frontend:latest` |
-| `EHUB_RINGSERVER_IMAGE` | `ringserver` / `ringserver-dep-test` | `ghcr.io/upri-earthquake/receiver-ringserver:latest` |
+| Backend and migration job | Set a shared tag or backend image. The legacy backend at `:latest` is incompatible. | `earthquake-hub-backend:dev` |
+| Frontend | `earthquake-hub-frontend:latest` | `earthquake-hub-frontend:dev` |
+| Ringserver | `receiver-ringserver:latest` | `receiver-ringserver:latest` |
 
-**The backend image is required because this configuration runs the PostgreSQL backend.** The backend's `:latest` tag is still the MongoDB backend, which this configuration can't run, so there is no default to fall back on. Set `EHUB_BACKEND_IMAGE` to a PostgreSQL backend image from the release record. The health check requires an image with `GET /ready`, such as backend commit `bd72274`:
+All three images are in `ghcr.io/upri-earthquake/`. Only `EHUB_RINGSERVER_IMAGE` overrides ringserver. A production default of `:stable` requires an approved, compatible release pair.
 
-```dotenv
-EHUB_BACKEND_IMAGE=ghcr.io/upri-earthquake/earthquake-hub-backend:sha-bd72274793e67f335291a35c913ae57a4c240c69@sha256:b974836cfec46bebbe942a4ec28b83d99223df29243ff3b52fe240179b6636c5
+Preview the staging selection on the host and compare both registry digests with the pair recorded during [promotion](release-promotion.md). These checks read image metadata. They do not pull layers or start services.
+
+```bash
+docker compose --env-file .env config --images
+bash .github/scripts/check-backend-image.sh --compose docker-compose.yml .env
+docker buildx imagetools inspect ghcr.io/upri-earthquake/earthquake-hub-frontend:staging
 ```
 
-Before deploying, check the value: `bash .github/scripts/check-backend-image.sh` (reads `.env`, or pass another file). It fails if the value is unset, not pinned by digest, or one of the MongoDB backend images listed in `.github/scripts/legacy-backend-images.txt`. An image it doesn't know is caught at start-up instead: a backend without PostgreSQL migrations fails the migrate step, so it never starts.
+For dep-test use `--compose docker-compose.dep-test.yml .dep-test.env`. The Compose preflight uses Python 3 and resolves a tag with Buildx before checking the digest against known legacy backend images. At startup the migration job must succeed and the API must serve `GET /ready`. Follow section 10 for database and volume setup.
 
-Which hosts this affects:
-
-- **A host still on an earlier Commons revision**, such as production until its cutover: nothing changes. Its own checkout and `.env` keep running the MongoDB backend from `:latest`. This revision reaches it only when the host is upgraded on purpose.
-- **A host upgraded to this revision** (staging, a deployment test, production at cutover): before `docker compose up`, set `EHUB_BACKEND_IMAGE`, add the `PG_*` values to `.env`, and create the `ehub-postgres-data` volume (section 10). If any of them is missing, Compose stops before starting anything, instead of starting a backend that can't reach its database.
-
-The frontend and ringserver variables stay optional: unset, Compose uses the same `:latest` images as before. To pin an environment, set each variable to the exact reference from the release record, with both tag and digest:
-
-```dotenv
-EHUB_BACKEND_IMAGE=ghcr.io/upri-earthquake/earthquake-hub-backend:sha-<40-char commit>@sha256:<digest>
-```
-
-Docker pulls by digest when one is present; the tag is there for people reading the file. Use digests from a recorded promotion ([release-promotion.md](release-promotion.md)), never a value read from a moving tag at deploy time. To confirm what a reference resolves to without pulling it: `docker buildx imagetools inspect <image>:<tag>`.
+For production upgrades and repeatable replays, set the full image references from the release record. The existing offline release check, `bash .github/scripts/check-backend-image.sh .env`, requires a pinned backend override. Pin both components to reproduce a staging run after its tags move.
 
 ## 5. Staging isolation
 
@@ -108,7 +101,7 @@ The Compose files assume one stack per Docker host. Run staging on its own VM; d
 | Network | `earthquake-hub-network`, subnet `172.21.0.0/16`, fixed IPs. The deployment-test file uses the same subnet and IPs. | Separate VM. Two stacks on one host fail with "Pool overlaps". |
 | Data | External volume `ehub-postgres-data` (and the legacy `earthquake-hub-mongodb-data`), `UPLOAD_HOST_DIR`, `ringserver-configs/{ring.conf,ring,auth}`, `../hazdev-geoserve-ws/data/`, `bastion/ssh/`. | Staging's own copies. Never mount production volumes or directories. Copying production data (it holds user accounts) needs separate approval. |
 | Secrets | `.env`, `bastion/ssh/` keys, certificates, ringserver `auth/`, the Nginx tunnel path secret. | Generate new values. Separate signing keys stop staging tokens from working on production and the other way round. |
-| Image inputs | Moving `:latest` defaults. | Set all three `EHUB_*_IMAGE` variables to the digests of the staging candidate (section 4). |
+| Image inputs | Use the recorded production digests. | Set `EHUB_APP_TAG=staging` and verify the promoted pair (section 4). |
 | Site name and TLS | `earthquake.up.edu.ph` and its certificate path are written into `https_data/nginx.d/nginx.conf`. | Needs its own site name and certificate. Keep staging values on the staging host; don't edit the production config for it. How staging provides its Nginx config is decided in the staging deployment task. |
 | Outgoing effects | Email, Google Analytics, sensor alert emails, USGS and FDSN queries. | Point email at a test inbox (for example Mailpit), use `REACT_APP_GA_MEASUREMENT_ID_DEV`, and set `ALERT_EMAIL_ADMIN_TO` to a team address, so staging never contacts real users. |
 
@@ -124,7 +117,7 @@ bash .github/scripts/validate-static.sh    # CI job "Static checks"
 
 | Script | What it checks |
 | --- | --- |
-| `validate-compose.sh` | Every variable the Compose files read is in `.env.example`. Both files render with `.env.example` without errors or warnings. The pinned references in `.github/scripts/fixtures/pinned-images.env` reach the services. The deployment-test backend gets every variable the production backend does. In each file, the migrate service uses the backend's image and database settings, and `PG_HOST` names a service in that file. Rendering without `EHUB_BACKEND_IMAGE` fails and names the variable. `check-backend-image.sh` passes `.env.example` and the fixture, and rejects an unset value, `:latest` and a MongoDB backend digest. Moving default tags are reported as notices. |
+| `validate-compose.sh` | Checks both rendered stacks, shared tags, component overrides, digest pins, backend environment parity and readiness. Both migration jobs must use the same database settings and image as their API. |
 | `validate-nginx.sh` | `nginx -t` on both config directories, in the image `docker-compose.yml` uses, with a throwaway certificate and placeholder upstream hosts, and no network. |
 | `validate-static.sh` | LF line endings in git. The executable bit on `bastion/` and `ringserver-configs/` scripts. `bash -n` and shellcheck. Python and YAML syntax. No committed `.env` files, private keys, or real tunnel path secret. |
 
@@ -135,7 +128,7 @@ None of the three scripts read `.env`, use credentials, pull application images,
 On a server, these read-only checks use the server's real `.env`:
 
 ```bash
-bash .github/scripts/check-backend-image.sh   # EHUB_BACKEND_IMAGE is a pinned PostgreSQL backend image
+bash .github/scripts/check-backend-image.sh --compose docker-compose.yml .env
 docker compose config --quiet                 # prints nothing when the file and .env are valid
 docker exec nginx-proxy nginx -t
 ```
@@ -171,7 +164,7 @@ A 503 from `/api/ready` identifies a database, migration, or schema problem. Ins
 | 502 on `/api/` | Backend crashed or is still starting. | `docker logs ehub-backend`. A common cause is `UPLOAD_DIR must be configured when NODE_ENV=production`. |
 | `external volume "ehub-postgres-data" not found` | New host. | `docker volume create ehub-postgres-data`. Only do this on a host that has no data yet. |
 | `required variable PG_PASSWORD is missing a value` | `.env` lacks a `PG_*` value. | Fill in `PG_DATABASE`, `PG_USER` and `PG_PASSWORD` (section 3). |
-| `required variable EHUB_BACKEND_IMAGE is missing a value` | `.env` doesn't set the backend image, which has no default in this revision. | Set it to a pinned PostgreSQL backend image and run `check-backend-image.sh` (section 4). |
+| Standard Compose reports that a backend service has neither an image nor a build context | Both backend selectors are empty. | Set `EHUB_APP_TAG` or `EHUB_BACKEND_IMAGE` and repeat the preflight in section 4. |
 | `ehub-backend-migrate` exits non-zero at once (for example `Missing script: "db:pg:migrate"` in its log), and the backend doesn't start | `EHUB_BACKEND_IMAGE` is a backend built before the PostgreSQL move. | Use a PostgreSQL backend image (section 4). |
 | `service "ehub-backend-migrate" didn't complete successfully: exit 1`, and the backend doesn't start | A migration failed, or the database can't be reached. | `docker logs ehub-backend-migrate`. The backend stays down on purpose, so it never runs on a half-migrated schema. |
 | `password authentication failed for user …` | `PG_USER` or `PG_PASSWORD` changed after the volume was first created; they only apply to an empty volume. | Restore the original values in `.env`, or change the password inside PostgreSQL (`ALTER USER`) to match. |
@@ -238,7 +231,7 @@ This order covers starting a stack. To change the backend image on a running hos
 
 ### Requirements
 
-- **Backend image.** `EHUB_BACKEND_IMAGE` is required and must be a pinned PostgreSQL backend image (section 4). Older backend images still expect MongoDB; they fail the migrate step, so the backend doesn't start. Deploy this Compose configuration and the PostgreSQL backend release together.
+- **Backend image.** Select a PostgreSQL-compatible backend with migrations and readiness support (section 4). Pin the approved image for a production upgrade. Older backend images still expect MongoDB; they fail the migrate step, so the backend doesn't start. Deploy this Compose configuration and the PostgreSQL backend release together.
 - **Volume.** Create `ehub-postgres-data` once (section 2). It's external, so `docker compose down -v` never deletes it.
 
 ### Operations

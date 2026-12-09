@@ -61,8 +61,7 @@ services:
       REACT_APP_SEIS_DEMO_URL: ${REACT_APP_SEIS_DEMO_URL:-}
       REACT_APP_VERSION: ${REACT_APP_VERSION:-}
       REACT_APP_GA_MEASUREMENT_ID_DEV: ${REACT_APP_GA_MEASUREMENT_ID_DEV}
-    # Image input: set EHUB_FRONTEND_IMAGE to a recorded image@sha256 reference to pin it (see docs/deployment-runbook.md).
-    image: "${EHUB_FRONTEND_IMAGE:-ghcr.io/upri-earthquake/earthquake-hub-frontend:latest}"
+    image: "${EHUB_FRONTEND_IMAGE:-ghcr.io/upri-earthquake/earthquake-hub-frontend:${EHUB_APP_TAG:-dev}}"
     depends_on:
       - "earthquake-hub-backend-dep-test"
     expose:
@@ -227,9 +226,7 @@ services:
         condition: service_completed_successfully
       upload-permissions-dep-test:
         condition: service_completed_successfully
-    # Image input, required: EHUB_BACKEND_IMAGE is a pinned PostgreSQL backend image (image:tag@sha256:digest).
-    # No default: `:latest` is still the MongoDB backend (see docs/deployment-runbook.md, section 4).
-    image: "${EHUB_BACKEND_IMAGE:?set EHUB_BACKEND_IMAGE to a pinned PostgreSQL backend image, see docs/deployment-runbook.md section 4}"
+    image: &backend-image "${EHUB_BACKEND_IMAGE:-ghcr.io/upri-earthquake/earthquake-hub-backend:${EHUB_APP_TAG:-dev}}"
     healthcheck:
       test:
         - CMD
@@ -255,7 +252,7 @@ services:
   # It runs on every `up` and does nothing when the schema is current. Uses the backend image.
   earthquake-hub-backend-migrate-dep-test:
     container_name: earthquake-hub-backend-migrate-dep-test
-    image: "${EHUB_BACKEND_IMAGE:?set EHUB_BACKEND_IMAGE to a pinned PostgreSQL backend image, see docs/deployment-runbook.md section 4}"
+    image: *backend-image
     command: ["dumb-init", "npm", "run", "db:pg:migrate"]
     environment:
       NODE_ENV: production
