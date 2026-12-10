@@ -61,6 +61,9 @@ mapfile -t names < <(grep -ohE '\$\{[A-Za-z_][A-Za-z0-9_]*' "${COMPOSE_FILES[@]}
 # result depends only on the committed fixtures.
 unset "${names[@]}" COMPOSE_FILE COMPOSE_PROJECT_NAME COMPOSE_PROFILES 2>/dev/null || true
 
+# Only used to render Compose in this process. Deployments supply their own password.
+export PG_PASSWORD=ci-render-only
+
 echo "== Every variable the Compose files read is listed in ${ENV_EXAMPLE}"
 missing=0
 for name in "${names[@]}"; do
