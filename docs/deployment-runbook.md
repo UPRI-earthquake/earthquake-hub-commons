@@ -29,7 +29,7 @@ On the Docker host, before the first `docker compose up`:
 
 1. Docker Engine with the Compose v2 plugin (`docker compose`).
 2. Ports 80 and 443 (Nginx) and 16000 (ringserver) are free and open as required. Port 7001 (WSTunnel, host network) must be reachable from the Docker bridge. See the firewall note in the [README](../README.md#wstunnel-troubleshooting-map).
-3. The subnet `172.21.0.0/16` is unused on the host, because the Compose files assign fixed container IPs.
+3. The subnet for the stack is available on the host. Standard Compose uses `172.21.0.0/16`, and dep-test uses `172.24.0.0/24`.
 4. The external PostgreSQL volume exists: `docker volume create ehub-postgres-data`. For the deployment-test stack, create `ehub-postgres-data-dep-test` instead. Don't reuse `earthquake-hub-postgres-data`: the backend's local development setup uses that name. The legacy MongoDB volume (`earthquake-hub-mongodb-data`) is only needed when the `legacy-mongodb` profile is used (section 10).
 5. `../hazdev-geoserve-ws` is checked out next to this repository. Compose builds the geoserve images from it, and the geoserve database data lives in its `data/` directory.
 6. SeisComP's FDSN web service listens on the host at port 8080. Nginx proxies `/fdsnws/` to `host.docker.internal:8080`.
@@ -98,7 +98,7 @@ The Compose files assume one stack per Docker host. Run staging on its own VM; d
 | Project name | No `name:` in the Compose files, so it comes from the checkout directory name. | Set `COMPOSE_PROJECT_NAME`, for example `ehub-staging`. **Don't** add or change a project name on the production host: Compose would treat the running containers as a different project, and the fixed container names would then conflict. |
 | Container names | Fixed: `nginx-proxy`, `ehub-frontend`, `ehub-backend`, `ehub-backend-migrate`, `ehub-postgres`, `ringserver`, `wstunnel-server`, and `mongodb` with the `legacy-mongodb` profile. Scripts and docs use these names. | They can only exist once per Docker host, which is one reason staging needs its own VM. |
 | Host ports | 80, 443, 16000, and 7001 (`wstunnel-server` uses host networking); `127.0.0.1:27017` with the `legacy-mongodb` profile. PostgreSQL publishes no host port. | Separate VM. Restrict access with the VM's firewall. |
-| Network | `earthquake-hub-network`, subnet `172.21.0.0/16`, fixed IPs. The deployment-test file uses the same subnet and IPs. | Separate VM. Two stacks on one host fail with "Pool overlaps". |
+| Network | `earthquake-hub-network`, subnet `172.21.0.0/16`, fixed IPs. Dep-test uses `earthquake-hub-network-dep-test` on `172.24.0.0/24`. | Staging still uses a separate VM. Run standard Compose and dep-test one at a time on a local host because they share published ports. |
 | Data | External volume `ehub-postgres-data` (and the legacy `earthquake-hub-mongodb-data`), `UPLOAD_HOST_DIR`, `ringserver-configs/{ring.conf,ring,auth}`, `../hazdev-geoserve-ws/data/`, `bastion/ssh/`. | Staging's own copies. Never mount production volumes or directories. Copying production data (it holds user accounts) needs separate approval. |
 | Secrets | `.env`, `bastion/ssh/` keys, certificates, ringserver `auth/`, the Nginx tunnel path secret. | Generate new values. Separate signing keys stop staging tokens from working on production and the other way round. |
 | Image inputs | Use the recorded production digests. | Set `EHUB_APP_TAG=staging` and verify the promoted pair (section 4). |
@@ -169,7 +169,7 @@ A 503 from `/api/ready` identifies a database, migration, or schema problem. Ins
 | `service "ehub-backend-migrate" didn't complete successfully: exit 1`, and the backend doesn't start | A migration failed, or the database can't be reached. | `docker logs ehub-backend-migrate`. The backend stays down on purpose, so it never runs on a half-migrated schema. |
 | `password authentication failed for user …` | `PG_USER` or `PG_PASSWORD` changed after the volume was first created; they only apply to an empty volume. | Restore the original values in `.env`, or change the password inside PostgreSQL (`ALTER USER`) to match. |
 | Backend log: `relation "…" does not exist` | Migrations didn't run: an image without them, or a backend started outside Compose. | `docker compose up -d ehub-backend` runs the migrate service first. Check `docker logs ehub-backend-migrate`. |
-| `Pool overlaps with other one on this address space` | Another stack on the host uses `172.21.0.0/16`. | Run one stack per host (section 5). |
+| `Pool overlaps with other one on this address space` | An existing Docker network overlaps the stack subnet. | Use `docker network ls` and `docker network inspect` to identify the overlap. Remove a leftover network only after confirming that it has no containers and is no longer needed. |
 | `The container name "/ehub-backend" is already in use` | A second project, or a changed project name, on the same host. | Use the original checkout directory and project name. |
 | Ringserver: `permission denied` or `/bin/bash^M: bad interpreter` | `entrypoint.sh` lost its executable bit, or was checked out with CRLF. | CI checks both. On the host: `git config core.autocrlf false`, then `git checkout -- ringserver-configs/entrypoint.sh` and `chmod +x` it. |
 | Compose warns `The "X" variable is not set` | `.env` is missing a variable. | Compare with `.env.example`. |

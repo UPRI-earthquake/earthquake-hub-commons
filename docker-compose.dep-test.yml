@@ -10,7 +10,7 @@ services:
       - "earthquake-hub-frontend-dep-test"
     networks:
       app-network:
-        ipv4_address: 172.21.0.10
+        ipv4_address: 172.24.0.10
     ports:  # expose nginx ports to host
       - "80:80"
       - "443:443"
@@ -34,6 +34,7 @@ services:
 
   upload-permissions-dep-test:
     image: alpine:3.20
+    network_mode: none
     command: sh -c "mkdir -p /uploads && chown -R 1000:1000 /uploads && chmod -R u+rwX,go+rX /uploads"
     volumes:
       - type: bind
@@ -70,7 +71,7 @@ services:
        - "host.docker.internal:host-gateway"
     networks:
       app-network:
-        ipv4_address: 172.21.0.2
+        ipv4_address: 172.24.0.2
 
   earthquake-hub-backend-dep-test:
     container_name: earthquake-hub-backend-dep-test
@@ -245,7 +246,7 @@ services:
        - "host.docker.internal:host-gateway"
     networks:
       app-network:
-        ipv4_address: 172.21.0.3
+        ipv4_address: 172.24.0.3
 
   # Applies pending database migrations, then exits; the backend starts only if it succeeds.
   # It runs on every `up` and does nothing when the schema is current. Uses the backend image.
@@ -265,7 +266,7 @@ services:
         condition: service_healthy
     networks:
       app-network:
-        ipv4_address: 172.21.0.11 # fixed, so Docker never gives it an address another service needs
+        ipv4_address: 172.24.0.11 # fixed, so Docker never gives it an address another service needs
 
   # The backend's database: PostgreSQL with PostGIS. Reachable only on app-network (no host port);
   # use `docker exec -it ehub-postgres-dep-test psql -U <PG_USER> -d <PG_DATABASE>` for admin access.
@@ -297,7 +298,7 @@ services:
       start_period: 30s
     networks:
       app-network:
-        ipv4_address: 172.21.0.9
+        ipv4_address: 172.24.0.9
 
   ringserver-dep-test:
     container_name: ringserver-dep-test
@@ -308,7 +309,7 @@ services:
       - "18000"
     networks:
       app-network:
-        ipv4_address: 172.21.0.4
+        ipv4_address: 172.24.0.4
     ports:
       - "16000:16000" # make host's 16000 connect to RS's 16000
     volumes:
@@ -334,7 +335,7 @@ services:
       - "127.0.0.1:27017:27017" # bind to loopback to avoid exposing mongo externally
     networks:
       app-network:
-        ipv4_address: 172.21.0.5
+        ipv4_address: 172.24.0.5
 
 
 # TODO: Add admin-frontend
@@ -369,7 +370,7 @@ services:
       - ../hazdev-geoserve-ws/data/pgdata:/var/lib/postgresqsl/data/pgdata
     networks:
       app-network:
-        ipv4_address: 172.21.0.6
+        ipv4_address: 172.24.0.6
 
   geoserve-ws:
     build:
@@ -389,7 +390,7 @@ services:
       - "80"
     networks:
       app-network:
-        ipv4_address: 172.21.0.7
+        ipv4_address: 172.24.0.7
 
 volumes:
   ehub-postgres-data-dep-test:
@@ -405,4 +406,4 @@ networks:
     driver: bridge
     ipam:
       config:
-        - subnet: 172.21.0.0/16
+        - subnet: 172.24.0.0/24
