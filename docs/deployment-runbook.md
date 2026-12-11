@@ -27,10 +27,10 @@ Files a host may add that git ignores: `.env`, `.dep-test.env`, `https_data/ngin
 
 On the Docker host, before the first `docker compose up`:
 
-1. Docker Engine with the Compose v2 plugin (`docker compose`).
+1. Docker Engine with the Compose v2 plugin (`docker compose`), Bash, and Python 3 on Linux or WSL for the setup tools.
 2. Ports 80 and 443 (Nginx) and 16000 (ringserver) are free and open as required. Port 7001 (WSTunnel, host network) must be reachable from the Docker bridge. See the firewall note in the [README](../README.md#wstunnel-troubleshooting-map).
 3. The subnet for the stack is available on the host. Standard Compose uses `172.21.0.0/16`, and dep-test uses `172.24.0.0/24`.
-4. The external PostgreSQL volume exists: `docker volume create ehub-postgres-data`. For the deployment-test stack, create `ehub-postgres-data-dep-test` instead. Don't reuse `earthquake-hub-postgres-data`: the backend's local development setup uses that name. The legacy MongoDB volume (`earthquake-hub-mongodb-data`) is only needed when the `legacy-mongodb` profile is used (section 10).
+4. Select the stack’s own PostgreSQL volume. The setup script creates it on first install and reuses it on later runs. Section 10 covers the legacy MongoDB source.
 5. `../hazdev-geoserve-ws` is checked out next to this repository. Compose builds the geoserve images from it, and the geoserve database data lives in its `data/` directory.
 6. SeisComP's FDSN web service listens on the host at port 8080. Nginx proxies `/fdsnws/` to `host.docker.internal:8080`.
 7. A TLS certificate exists for the site name in the Nginx config, under `https_data/certbot/conf/live/<domain>/`. Nginx doesn't start without it.
@@ -96,7 +96,7 @@ The Compose files assume one stack per Docker host. Run staging on its own VM; d
 | Item | Production today | Staging |
 | --- | --- | --- |
 | Project name | No `name:` in the Compose files, so it comes from the checkout directory name. | Set `COMPOSE_PROJECT_NAME`, for example `ehub-staging`. **Don't** add or change a project name on the production host: Compose would treat the running containers as a different project, and the fixed container names would then conflict. |
-| Container names | Fixed: `nginx-proxy`, `ehub-frontend`, `ehub-backend`, `ehub-backend-migrate`, `ehub-postgres`, `ringserver`, `wstunnel-server`, and `mongodb` with the `legacy-mongodb` profile. Scripts and docs use these names. | They can only exist once per Docker host, which is one reason staging needs its own VM. |
+| Container names | Fixed: `nginx-proxy`, `ehub-frontend`, `ehub-backend`, `ehub-postgres`, `ringserver`, `wstunnel-server`, and `mongodb` with the `legacy-mongodb` profile. Scripts and docs use these names. | They can only exist once per Docker host, which is one reason staging needs its own VM. |
 | Host ports | 80, 443, 16000, and 7001 (`wstunnel-server` uses host networking); `127.0.0.1:27017` with the `legacy-mongodb` profile. PostgreSQL publishes no host port. | Separate VM. Restrict access with the VM's firewall. |
 | Network | `earthquake-hub-network`, subnet `172.21.0.0/16`, fixed IPs. Dep-test uses `earthquake-hub-network-dep-test` on `172.24.0.0/24`. | Staging still uses a separate VM. Run standard Compose and dep-test one at a time on a local host because they share published ports. |
 | Data | External volume `ehub-postgres-data` (and the legacy `earthquake-hub-mongodb-data`), `UPLOAD_HOST_DIR`, `ringserver-configs/{ring.conf,ring,auth}`, `../hazdev-geoserve-ws/data/`, `bastion/ssh/`. | Staging's own copies. Never mount production volumes or directories. Copying production data (it holds user accounts) needs separate approval. |
@@ -117,7 +117,7 @@ bash .github/scripts/validate-static.sh    # CI job "Static checks"
 
 | Script | What it checks |
 | --- | --- |
-| `validate-compose.sh` | Checks both rendered stacks, shared tags, component overrides, digest pins, backend environment parity and readiness. Both migration jobs must use the same database settings and image as their API. |
+| `validate-compose.sh` | Checks both rendered stacks, shared tags, component overrides, digest pins, backend environment parity and readiness. Both backends must depend on healthy PostgreSQL, with setup jobs outside Compose startup. |
 | `validate-nginx.sh` | `nginx -t` on both config directories, in the image `docker-compose.yml` uses, with a throwaway certificate and placeholder upstream hosts, and no network. |
 | `validate-static.sh` | LF line endings in git. The executable bit on `bastion/` and `ringserver-configs/` scripts. `bash -n` and shellcheck. Python and YAML syntax. No committed `.env` files, private keys, or real tunnel path secret. |
 
@@ -141,9 +141,8 @@ Compose checks PostgreSQL connectivity and backend readiness. Run the following 
 
 | Service | Check | Expected |
 | --- | --- | --- |
-| All | `docker compose ps -a` | Long-running services `running`; `ehub-postgres` and `ehub-backend` `(healthy)`. `upload-permissions` and `ehub-backend-migrate` exited with code 0. `certbot` exits, because it only runs on demand. |
+| All | `docker compose ps -a` | Long-running services `running`; `ehub-postgres` and `ehub-backend` `(healthy)`. `certbot` exits, because it only runs on demand. |
 | `ehub-postgres` | `docker exec ehub-postgres pg_isready -h 127.0.0.1 -U <PG_USER> -d <PG_DATABASE>` | `accepting connections` |
-| `ehub-backend-migrate` | `docker logs ehub-backend-migrate` | `Batch N run: …` after an upgrade, or `Already up to date` |
 | `nginx-proxy` | `docker exec nginx-proxy nginx -t`, then `curl -sI https://<site>/robots.txt` | "syntax is ok", then HTTP 200 |
 | `ehub-frontend` | `curl -s -o /dev/null -w '%{http_code}\n' https://<site>/` | `200` |
 | `ehub-backend` | `curl -fsS https://<site>/api/ready` | HTTP 200 with `ready: true` and `database`, `migrations`, and `schema` all `ok` |
@@ -165,10 +164,10 @@ A 503 from `/api/ready` identifies a database, migration, or schema problem. Ins
 | `external volume "ehub-postgres-data" not found` | New host. | `docker volume create ehub-postgres-data`. Only do this on a host that has no data yet. |
 | `required variable PG_PASSWORD is missing a value` | `.env` lacks a `PG_*` value. | Fill in `PG_DATABASE`, `PG_USER` and `PG_PASSWORD` (section 3). |
 | Standard Compose reports that a backend service has neither an image nor a build context | Both backend selectors are empty. | Set `EHUB_APP_TAG` or `EHUB_BACKEND_IMAGE` and repeat the preflight in section 4. |
-| `ehub-backend-migrate` exits non-zero at once (for example `Missing script: "db:pg:migrate"` in its log), and the backend doesn't start | `EHUB_BACKEND_IMAGE` is a backend built before the PostgreSQL move. | Use a PostgreSQL backend image (section 4). |
-| `service "ehub-backend-migrate" didn't complete successfully: exit 1`, and the backend doesn't start | A migration failed, or the database can't be reached. | `docker logs ehub-backend-migrate`. The backend stays down on purpose, so it never runs on a half-migrated schema. |
+| Schema setup fails with `Missing script: "db:pg:migrate"` | The selected backend image predates PostgreSQL. | Select a PostgreSQL backend image and rerun schema setup. |
+| `up --wait` fails and `/ready` reports pending migrations | Schema setup has not run for this image. | Stop the backend, run `migrate-schema` for the chosen stack, then start it again. |
 | `password authentication failed for user …` | `PG_USER` or `PG_PASSWORD` changed after the volume was first created; they only apply to an empty volume. | Restore the original values in `.env`, or change the password inside PostgreSQL (`ALTER USER`) to match. |
-| Backend log: `relation "…" does not exist` | Migrations didn't run: an image without them, or a backend started outside Compose. | `docker compose up -d ehub-backend` runs the migrate service first. Check `docker logs ehub-backend-migrate`. |
+| Backend log: `relation "…" does not exist` | Migrations didn't run: the schema setup step was skipped, or the selected image expects a newer schema. | Stop the backend, then run `./scripts/setup-commons.sh standard migrate-schema` and check its output. |
 | `Pool overlaps with other one on this address space` | An existing Docker network overlaps the stack subnet. | Use `docker network ls` and `docker network inspect` to identify the overlap. Remove a leftover network only after confirming that it has no containers and is no longer needed. |
 | `The container name "/ehub-backend" is already in use` | A second project, or a changed project name, on the same host. | Use the original checkout directory and project name. |
 | Ringserver: `permission denied` or `/bin/bash^M: bad interpreter` | `entrypoint.sh` lost its executable bit, or was checked out with CRLF. | CI checks both. On the host: `git config core.autocrlf false`, then `git checkout -- ringserver-configs/entrypoint.sh` and `chmod +x` it. |
@@ -219,20 +218,35 @@ Rolling back configuration and images does not roll back data. If a release chan
 
 The backend stores its data in PostgreSQL 18 with PostGIS 3.6 (`postgis/postgis:18-3.6`), in the `ehub-postgres` service (`ehub-postgres-dep-test` in the deployment-test file). The database is reachable only on the Compose network. Schema and rules: the backend's `POSTGRES.md` and `DB_SCHEMA.md`.
 
-### Start-up order
+### First install and normal startup
 
-`docker compose up -d` starts the services in this order:
+From the Commons directory, configure `.dep-test.env` or `.env` first. Select the same candidate application images in both stacks when checking a rollout.
 
-1. `ehub-postgres` starts. On the first start of an empty volume, it creates `PG_USER` and `PG_DATABASE`. It creates no extensions: the first migration adds them.
-2. When `ehub-postgres` is healthy, `ehub-backend-migrate` runs `npm run db:pg:migrate` from the backend image and exits. When nothing is pending, it changes nothing.
-3. `ehub-backend` starts only if the migration exited with code 0.
+```bash
+# Quick pre-deployment check
+./scripts/setup-commons.sh dep-test init
+docker compose --env-file .dep-test.env -f docker-compose.dep-test.yml \
+  up -d --wait nginx-proxy-dep-test ringserver-dep-test
 
-This order covers starting a stack. To change the backend image on a running host, follow [Upgrading the backend image](#upgrading-the-backend-image) rather than a plain `docker compose up -d`. In a test with Compose v5.5, `up -d` did remove the old backend before the new migrations ran, but that order comes from Compose, not from this configuration, and `up -d` takes no backup to return to if a migration or the new backend fails.
+# Standard Commons, after stopping dep-test
+./scripts/setup-commons.sh standard init
+docker compose up -d --wait nginx-proxy ringserver geoserve-db geoserve-ws wstunnel-server
+```
 
-### Requirements
+Run the startup command only after setup succeeds. `init` prepares the upload directory, creates or reuses the stack's PostgreSQL volume, waits for PostgreSQL, and runs Knex from the selected backend image. It checks upload access as the image's default user. It changes only the directory itself when permissions need repair. Review existing nested file permissions separately if a restored mount uses a different owner.
 
-- **Backend image.** Select a PostgreSQL-compatible backend with migrations and readiness support (section 4). Pin the approved image for a production upgrade. Older backend images still expect MongoDB; they fail the migrate step, so the backend doesn't start. Deploy this Compose configuration and the PostgreSQL backend release together.
-- **Volume.** Create `ehub-postgres-data` once (section 2). It's external, so `docker compose down -v` never deletes it.
+For a routine restart, repeat only the applicable Compose startup command. For a backend image upgrade, follow the upgrade procedure below. If startup fails with pending migrations, stop the backend, run schema setup, then retry `up --wait`.
+
+Dep-test verifies the app path through nginx, the backend, PostgreSQL, and ringserver. Check GeoServe, WSTunnel, and host integrations in standard Commons. The app startup command leaves the legacy MongoDB service and on-demand Certbot outside this run.
+
+When moving from a revision with startup helpers, run `down` with the old Compose file before switching revisions. If you have already switched, use the applicable command below to remove the old helper containers as orphans. Run these from the same Compose project used to start the stack. The external database volumes are retained.
+
+```bash
+docker compose --env-file .dep-test.env -f docker-compose.dep-test.yml \
+  --profile legacy-mongodb down --remove-orphans
+
+docker compose --profile legacy-mongodb down --remove-orphans
+```
 
 ### Operations
 
@@ -284,24 +298,37 @@ The API is down from step 2 until step 5 passes, so plan a maintenance window. T
 4. **Migrate with the candidate, on its own.**
 
    ```bash
-   docker compose up --no-deps --exit-code-from ehub-backend-migrate ehub-backend-migrate
-   echo "migrate exit code: $?"
+   ./scripts/setup-commons.sh standard migrate-schema
    ```
 
    It prints the migrations it applied (`Batch N run: …`), or `Already up to date`, and must exit with `0`. If it doesn't, go to "If a step fails". The backend is still stopped, so nothing has run against the partly changed schema.
-5. **Start the backend and check it.** Run `docker compose up -d ehub-backend` and verify the database, migration exit code, backend health, and proxied `/api/ready` response in section 7.
+5. **Start the backend and check it.** Run `docker compose up -d --wait ehub-backend` and verify the database, migration exit code, backend health, and proxied `/api/ready` response in section 7.
 6. **Record** the new image reference, the backup file and the result with the release.
 
 **If a step fails**
 
-- **Step 4 exits non-zero.** Read `docker logs ehub-backend-migrate`. Knex runs a batch in one transaction, so a failed batch normally changes nothing, but a migration that opts out of transactions (`exports.config = { transaction: false }`) can leave part of its change behind. Don't start the old backend until you've restored. Restore the step 3 backup into an empty database (Operations, "Restore a backup"), set `EHUB_BACKEND_IMAGE` back to the recorded previous reference, and run steps 4 and 5 with it. Step 4 should then print `Already up to date`.
+- **Step 4 exits non-zero.** Review the setup command output. Knex runs a batch in one transaction, so a failed batch normally changes nothing, but a migration that opts out of transactions (`exports.config = { transaction: false }`) can leave part of its change behind. Don't start the old backend until you've restored. Restore the step 3 backup into an empty database (Operations, "Restore a backup"), set `EHUB_BACKEND_IMAGE` back to the recorded previous reference, and run steps 4 and 5 with it. Step 4 should then print `Already up to date`.
 - **Step 5's checks fail.** `docker compose stop ehub-backend`, then do the same: restore the step 3 backup into an empty database, set the previous image, and run steps 4 and 5. Restoring discards anything written since step 5 started, so decide quickly.
 - **Can't restore** (no verified backup): leave the backend stopped and escalate. Don't start either image against a schema whose state isn't known.
 
-### Moving production off MongoDB
+### One-time MongoDB data copy
 
-Production data is still in MongoDB. Copying it into PostgreSQL is a separate, approved task: the backend's `POSTGRES.md` (section 6) describes it, and the copy scripts are in backend commit `f4e7db9`. Until that task is done and verified:
+Prepare the PostgreSQL schema first. Keep the target API and other writers stopped before applying the copy. Keep the MongoDB source stable throughout the operation. For a target with data you need to keep, back it up and verify the restore before applying the copy.
 
-- The `mongodb` service stays in the Compose files under the `legacy-mongodb` profile. It doesn't start by default, and the backend doesn't depend on it. For the copy: `docker compose --profile legacy-mongodb up -d mongodb`.
-- Keep `earthquake-hub-mongodb-data`. It's the source for the copy and for rolling back to the MongoDB backend.
-- Removing the service and the volume is a later change, after the move is verified.
+```bash
+# Dep-test uses its existing legacy volume.
+docker compose --env-file .dep-test.env -f docker-compose.dep-test.yml up -d mongodb-dep-test
+./scripts/migrate-mongodb-to-postgres.sh dep-test plan
+./scripts/migrate-mongodb-to-postgres.sh dep-test apply
+
+# Standard Commons uses its own legacy and PostgreSQL volumes.
+docker compose up -d mongodb
+./scripts/migrate-mongodb-to-postgres.sh standard plan
+./scripts/migrate-mongodb-to-postgres.sh standard apply
+```
+
+Run only the block for your chosen stack. The copy command checks the running database mounts and network. It downloads the pinned backend revision and builds a temporary runner on first use, so that run needs access to GitHub, the image registry, and npm. The runner uses the Commons network and does not require a database port on the host.
+
+Review baseline counts and the accounts-and-devices dry-run skips before applying. The later steps depend on rows copied by earlier steps. An apply failure tells you which step last completed. Review the copy output before retrying against the same source. If recovery requires a restore, keep the target backend stopped and restore the verified backup into an empty database using the database operations above.
+
+After the copy, reconcile skips and counts, check preserved legacy IDs and relationships, and verify that Commons serves a copied event. Keep the original MongoDB volume through verification. Production cutover is a separate operation and still needs review of the open data issues in the [backend migration findings](https://github.com/UPRI-earthquake/earthquake-hub-backend/blob/dev/docs/e2e/E2E_RESULTS.md#findings).
