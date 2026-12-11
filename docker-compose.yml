@@ -44,14 +44,6 @@ services:
       - ./https_data/certbot/conf:/etc/letsencrypt:rw          # Run the following command to renew the certificates:
       - ./https_data/certbot/www:/var/www/certbot:rw           #   docker compose run --rm certbot renew
 
-  upload-permissions:
-    image: alpine:3.20
-    command: sh -c "mkdir -p /uploads && chown -R 1000:1000 /uploads && chmod -R u+rwX,go+rX /uploads"
-    volumes:
-      - type: bind
-        source: ${UPLOAD_HOST_DIR:-./backend-uploads}
-        target: /uploads
-
   ehub-frontend:
     container_name: ehub-frontend
     environment: # load env vars from docker compose --env-file
@@ -86,7 +78,7 @@ services:
     container_name: ehub-backend
     environment:
       NODE_ENV: production
-      # PostgreSQL (ehub-postgres). Keep these the same as in ehub-backend-migrate.
+      # PostgreSQL (ehub-postgres). Setup uses this same connection.
       PG_HOST: ehub-postgres
       PG_PORT: 5432
       PG_DATABASE: ${PG_DATABASE}
@@ -230,12 +222,10 @@ services:
         source: ${UPLOAD_HOST_DIR:-./backend-uploads}
         target: ${UPLOAD_DIR:-/app/public/uploads}
     depends_on:
-      ehub-backend-migrate:
-        condition: service_completed_successfully
-      upload-permissions:
-        condition: service_completed_successfully
+      ehub-postgres:
+        condition: service_healthy
     # Standard deployments select a backend explicitly until the production alias is compatible.
-    image: &backend-image "${EHUB_BACKEND_IMAGE:-${EHUB_APP_TAG:+ghcr.io/upri-earthquake/earthquake-hub-backend:${EHUB_APP_TAG:-}}}"
+    image: "${EHUB_BACKEND_IMAGE:-${EHUB_APP_TAG:+ghcr.io/upri-earthquake/earthquake-hub-backend:${EHUB_APP_TAG:-}}}"
     healthcheck:
       test:
         - CMD
@@ -256,26 +246,6 @@ services:
     networks:
       app-network:
         ipv4_address: 172.21.0.3
-
-  # Applies pending database migrations, then exits; ehub-backend starts only if it succeeds.
-  # It runs on every `up` and does nothing when the schema is current. Uses the backend image.
-  ehub-backend-migrate:
-    container_name: ehub-backend-migrate
-    image: *backend-image
-    command: ["dumb-init", "npm", "run", "db:pg:migrate"]
-    environment:
-      NODE_ENV: production
-      PG_HOST: ehub-postgres
-      PG_PORT: 5432
-      PG_DATABASE: ${PG_DATABASE}
-      PG_USER: ${PG_USER}
-      PG_PASSWORD: ${PG_PASSWORD}
-    depends_on:
-      ehub-postgres:
-        condition: service_healthy
-    networks:
-      app-network:
-        ipv4_address: 172.21.0.11 # fixed, so Docker never gives it an address another service needs
 
   # The backend's database: PostgreSQL with PostGIS. Reachable only on app-network (no host port);
   # use `docker exec -it ehub-postgres psql -U <PG_USER> -d <PG_DATABASE>` for admin access.

@@ -1,0 +1,215 @@
+"""Explicit setup and legacy data copy for the two Commons stacks."""
+import argparse
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+
+ROOT = Path(__file__).resolve().parent.parent
+BACKEND_REPO = "https://github.com/UPRI-earthquake/earthquake-hub-backend.git"
+COPY_REVISION = "f4e7db99b7755184dc469f0d51460f24f7bd658c"
+PG_KEYS = ("PG_HOST", "PG_PORT", "PG_DATABASE", "PG_USER", "PG_PASSWORD")
+STACKS = {
+    "dep-test": (
+        "docker-compose.dep-test.yml", ".dep-test.env",
+        "earthquake-hub-backend-dep-test", "mongodb-dep-test",
+    ),
+    "standard": ("docker-compose.yml", ".env", "ehub-backend", "mongodb"),
+}
+
+
+def run(*args, capture=False, env=None, **options):
+    return subprocess.run(
+        args, cwd=ROOT, check=True, text=True, env=env,
+        stdout=subprocess.PIPE if capture else None, **options,
+    )
+
+
+def inspect(kind, name):
+    result = subprocess.run(
+        ["docker", kind, "inspect", name], capture_output=True, text=True,
+    )
+    if result.returncode:
+        if "no such" in result.stderr.lower():
+            return None
+        raise ValueError(result.stderr.strip())
+    return json.loads(result.stdout)[0]
+
+
+def database_volume(service):
+    (mount,) = (mount for mount in service["volumes"] if mount["type"] == "volume")
+    return mount["source"]
+
+
+class Stack:
+    def __init__(self, name):
+        file, env_file, self.backend_name, self.mongo_name = STACKS[name]
+        # Keep the operation tied to the named stack rather than shell file/profile overrides.
+        self.compose_env = dict(os.environ)
+        for key in ("COMPOSE_FILE", "COMPOSE_ENV_FILES", "COMPOSE_PROFILES"):
+            self.compose_env.pop(key, None)
+        self.compose = ("docker", "compose", "--env-file", env_file, "-f", file)
+        model = json.loads(self.compose_run(
+            "--profile", "legacy-mongodb", "config", "--format", "json", capture=True,
+        ).stdout)
+        self.services = model["services"]
+        self.backend = self.services[self.backend_name]
+        self.pg_env = {key: self.backend["environment"][key] for key in PG_KEYS}
+        self.pg_name = self.pg_env["PG_HOST"]
+        self.volumes = model["volumes"]
+        self.pg_volume = self.volume_name(self.pg_name)
+        self.network = model["networks"]["app-network"]["name"]
+        self.image = self.backend["image"]
+
+    def compose_run(self, *args, **options):
+        return run(*self.compose, *args, env=self.compose_env, **options)
+
+    def volume_name(self, service_name):
+        return self.volumes[database_volume(self.services[service_name])]["name"]
+
+    def container(self, service_name):
+        return inspect("container", self.services[service_name]["container_name"])
+
+    def require_stopped_backend(self):
+        # Check the fixed container name even if it belongs to a different Compose project.
+        backend = self.container(self.backend_name)
+        if backend and backend["State"]["Running"]:
+            raise ValueError(f"Stop {self.backend_name} before changing the database.")
+
+    def require_database(self, service_name):
+        container = self.container(service_name)
+        if not container or not container["State"]["Running"]:
+            raise ValueError(f"Start {service_name} in the selected Commons stack first.")
+        health = container["State"].get("Health")
+        if health and health["Status"] != "healthy":
+            raise ValueError(f"{service_name} is not healthy.")
+        expected_volume = self.volume_name(service_name)
+        if not any(m.get("Name") == expected_volume for m in container["Mounts"]):
+            raise ValueError(f"{service_name} is not using the expected volume {expected_volume}.")
+        network = container["NetworkSettings"]["Networks"].get(self.network)
+        if not network or service_name not in (network.get("Aliases") or []):
+            raise ValueError(f"{service_name} is not reachable by service name on {self.network}.")
+
+    def tool(self, image, settings, *command, flags=()):
+        env = dict(os.environ, **settings)
+        env_flags = [arg for key in settings for arg in ("--env", key)]
+        run("docker", "run", "--rm", *flags, "--network", self.network,
+            *env_flags, image, *command, env=env)
+
+    def prepare_uploads(self):
+        (mount,) = (
+            mount for mount in self.backend["volumes"]
+            if mount["target"] == self.backend["environment"]["UPLOAD_DIR"]
+            and mount["type"] == "bind"
+        )
+        source = Path(mount["source"]).resolve()
+        if source == Path(source.anchor):
+            raise ValueError("The upload bind mount must point to a dedicated directory.")
+        source.mkdir(parents=True, exist_ok=True)
+        args = ("docker", "run", "--rm", "--network", "none", "--entrypoint", "sh")
+        bind = f"type=bind,source={source},target=/uploads"
+        uid_gid = run(*args, self.image, "-ec", 'printf "%s:%s" "$(id -u)" "$(id -g)"',
+                      capture=True).stdout
+        # Repair only the mount root. Existing nested uploads retain their ownership and modes.
+        writable = subprocess.run(
+            [*args, "--mount", bind, self.image, "-ec", "test -w /uploads && test -x /uploads"],
+            cwd=ROOT,
+        )
+        if writable.returncode:
+            run(*args, "--user", "0:0", "--mount", bind, self.image, "-ec",
+                'chown "$1" /uploads && chmod u+rwx /uploads', "sh", uid_gid)
+            run(*args, "--mount", bind, self.image, "-ec", "test -w /uploads && test -x /uploads")
+        print(f"Upload directory is writable by the backend: {source}", flush=True)
+
+    def setup(self, action):
+        self.require_stopped_backend()
+        volume = inspect("volume", self.pg_volume)
+        if action == "init":
+            ensure_image(self.image)
+            self.prepare_uploads()
+            if not volume:
+                run("docker", "volume", "create", self.pg_volume)
+            print(f"{'Reusing' if volume else 'Created'} PostgreSQL volume {self.pg_volume}.",
+                  flush=True)
+            # Start a stopped existing database without recreating it (and losing local mappings).
+            db = self.container(self.pg_name)
+            if db and not db["State"]["Running"]:
+                self.compose_run("start", self.pg_name)
+            self.compose_run("up", "-d", "--no-recreate", "--wait", "--wait-timeout", "90",
+                             self.pg_name)
+        elif not volume:
+            raise ValueError(f"Volume {self.pg_volume} is missing. Use init for first setup.")
+        self.require_database(self.pg_name)
+        ensure_image(self.image)
+        self.tool(self.image, dict(self.pg_env, NODE_ENV="production"),
+                  "dumb-init", "npm", "run", "db:pg:migrate")
+
+    def copy(self, action):
+        if action == "apply":
+            self.require_stopped_backend()
+        self.require_database(self.pg_name)
+        self.require_database(self.mongo_name)
+        image = build_copy_image()
+        if action == "apply":
+            self.require_stopped_backend()
+        settings = dict(self.pg_env, MONGO_CONNX_TYPE="docker", MONGO_HOST=self.mongo_name,
+                        MONGO_PORT="27017", MONGO_NAME="latestEQs")
+        flags = ("--name", f"{self.network}-mongo-copy") if action == "apply" else ()
+        self.tool(image, settings, action, flags=flags)
+
+
+def ensure_image(image):
+    if not inspect("image", image):
+        run("docker", "pull", image)
+
+
+def build_copy_image():
+    dockerfile = ROOT / "scripts/Dockerfile.mongo-copy"
+    script = (ROOT / "scripts/mongo-copy.js").read_bytes()
+    inputs = hashlib.sha256(dockerfile.read_bytes() + script).hexdigest()[:12]
+    image = f"ehub-mongo-copy:{COPY_REVISION}-{inputs}"
+    if inspect("image", image):
+        return image
+    with tempfile.TemporaryDirectory(prefix="ehub-copy-") as directory:
+        context = Path(directory)
+        run("git", "init", "--quiet", directory)
+        run("git", "-C", directory, "fetch", "--quiet", "--depth", "1", BACKEND_REPO, COPY_REVISION)
+        run("git", "-C", directory, "checkout", "--quiet", "--detach", COPY_REVISION)
+        (context / ".dockerignore").write_text(".git\n", encoding="utf8")
+        (context / "mongo-copy.js").write_bytes(script)
+        run("docker", "buildx", "build", "--load", "--file", str(dockerfile), "--tag", image, directory)
+    return image
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("operation", choices=("setup", "copy"))
+    parser.add_argument("stack", choices=STACKS)
+    parser.add_argument("action")
+    args = parser.parse_args()
+    actions = ("init", "migrate-schema") if args.operation == "setup" else ("plan", "apply")
+    if args.action not in actions:
+        parser.error(f"{args.operation} requires one of: {', '.join(actions)}")
+    try:
+        stack = Stack(args.stack)
+        lock_path = Path(tempfile.gettempdir()) / f"commons-{os.getuid()}-{stack.network}.lock"
+        with lock_path.open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if args.operation == "setup":
+                stack.setup(args.action)
+            else:
+                stack.copy(args.action)
+    except BlockingIOError:
+        parser.exit(1, "Another Commons database operation is running for this stack.\n")
+    except subprocess.CalledProcessError as error:
+        # Avoid echoing arbitrary subprocess arguments or rendered configuration.
+        parser.exit(1, f"Command failed (exit {error.returncode}). See the output above.\n")
+    except (OSError, KeyError, ValueError) as error:
+        parser.exit(1, f"{error}\n")
+
+
+if __name__ == "__main__":
+    main()

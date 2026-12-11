@@ -177,17 +177,16 @@ for file in "${COMPOSE_FILES[@]}"; do
 done
 [[ $image_checks_ok -eq 1 ]] && echo "   ok: fixture passes; unset, :latest and a MongoDB digest are rejected"
 
-echo "== Backend variables: ${TEST_FILE} matches ${PROD_FILE}; each migrate service matches its backend"
+echo "== Backend variables: ${TEST_FILE} matches ${PROD_FILE}; database setup is explicit"
 if [[ -s "$work/$PROD_FILE.json" && -s "$work/$TEST_FILE.json" ]]; then
   if py="$(find_python)"; then
     if "$py" - "$(host_path "$work/$PROD_FILE.json")" "$(host_path "$work/$TEST_FILE.json")" <<'PY'; then
 import json
 import sys
 
-# file label -> (backend service, migrate service)
 SERVICES = {
-    "docker-compose.yml": ("ehub-backend", "ehub-backend-migrate"),
-    "docker-compose.dep-test.yml": ("earthquake-hub-backend-dep-test", "earthquake-hub-backend-migrate-dep-test"),
+    "docker-compose.yml": ("ehub-backend", "ehub-postgres"),
+    "docker-compose.dep-test.yml": ("earthquake-hub-backend-dep-test", "ehub-postgres-dep-test"),
 }
 DB_KEYS = ("PG_HOST", "PG_PORT", "PG_DATABASE", "PG_USER", "PG_PASSWORD")
 
@@ -198,22 +197,26 @@ for label, path in zip(SERVICES, sys.argv[1:3]):
 
 errors = []
 backend_env = {}
-for label, (backend, migrate) in SERVICES.items():
+for label, (backend, postgres) in SERVICES.items():
     services = rendered[label]["services"]
-    missing_services = [name for name in (backend, migrate) if name not in services]
-    if missing_services:
-        errors.append(f"{label}: service(s) {', '.join(missing_services)} not found; update the names in validate-compose.sh")
+    if backend not in services or postgres not in services:
+        errors.append(f"{label}: missing backend or PostgreSQL service")
         continue
+    if any("upload-permissions" in name or "backend-migrate" in name for name in services):
+        errors.append(f"{label}: setup jobs must run outside Compose startup")
     b_env = services[backend].get("environment") or {}
-    m_env = services[migrate].get("environment") or {}
+    pg_env = services[postgres].get("environment") or {}
     backend_env[label] = b_env
     for key in DB_KEYS:
         if key not in b_env:
             errors.append(f"{label}: {backend} does not set {key}")
-        elif b_env.get(key) != m_env.get(key):
-            errors.append(f"{label}: {migrate} must set {key} exactly as {backend} does")
-    if services[migrate].get("image") != services[backend].get("image"):
-        errors.append(f"{label}: {migrate} must use the same image as {backend}")
+    for key, pg_key in (("PG_DATABASE", "POSTGRES_DB"), ("PG_USER", "POSTGRES_USER"),
+                        ("PG_PASSWORD", "POSTGRES_PASSWORD")):
+        if b_env.get(key) != pg_env.get(pg_key):
+            errors.append(f"{label}: backend and PostgreSQL must agree on {key}")
+    dependencies = services[backend].get("depends_on") or {}
+    if b_env.get("PG_HOST") != postgres or dependencies.get(postgres, {}).get("condition") != "service_healthy":
+        errors.append(f"{label}: backend must use and wait for {postgres}")
     health = services[backend].get("healthcheck") or {}
     probe = health.get("test") or []
     if health.get("disable") or not any("http://127.0.0.1:5000/ready" in arg for arg in probe):
@@ -233,7 +236,7 @@ for error in errors:
 if errors:
     sys.exit(1)
 print(f"   ok: {len(prod_env)} production backend variables are also in the deployment-test file;"
-      " each migrate service matches its backend's database settings and image")
+      " normal startup has no setup jobs")
 PY
       :
     else
