@@ -43,6 +43,7 @@ On the Docker host, before the first `docker compose up`:
 
 | Group | Variables | Notes |
 | --- | --- | --- |
+| Deployment identity | `EHUB_DEPLOYMENT_ENV` | Required. Use `development` for local runs, `staging` on staging, and `production` on production. |
 | Image inputs | `EHUB_APP_TAG`, `EHUB_BACKEND_IMAGE`, `EHUB_FRONTEND_IMAGE`, `EHUB_RINGSERVER_IMAGE` | See section 4. |
 | Backend database | `PG_DATABASE`, `PG_USER`, `PG_PASSWORD` (**secret**); optional `JOB_LOCK_CLEANUP_ENABLED`, `JOB_LOCK_CLEANUP_INTERVAL_MIN` | `ehub-postgres` creates the database and user from these on the first start of an empty volume only (section 10). The Compose files set `PG_HOST` and `PG_PORT` themselves. |
 | Reverse geolocation | `GEOSERVE_HOST`, `GEOSERVE_PORT`, `TZ` | |
@@ -58,7 +59,7 @@ On the Docker host, before the first `docker compose up`:
 | Tunnel enrollment | `TUNNEL_REGISTER_SCRIPT`, `TUNNEL_REVOKE_SCRIPT`, `TUNNEL_RESOLVE_SCRIPT`, `TUNNEL_SCRIPT_TIMEOUT_MS`, `TUNNEL_REGISTRY_FILE`, `TUNNEL_BASTION_HOST`, `TUNNEL_BASTION_PORT`, `TUNNEL_BASTION_HOST_KEY`, `TUNNEL_PORT_RANGE_START`, `TUNNEL_PORT_RANGE_END`, `TUNNEL_WSS_URL`, `TUNNEL_WSS_PATH_PREFIX` (**secret** path), `WSTUNNEL_SERVER_VERSION` | `TUNNEL_WSS_PATH_PREFIX` must match the Nginx tunnel location on the host. |
 | Tunnel script SSH | `TUNNEL_SCRIPT_EXEC_MODE`, `TUNNEL_SCRIPT_SSH_HOST`, `TUNNEL_SCRIPT_SSH_PORT`, `TUNNEL_SCRIPT_SSH_USER`, `TUNNEL_SCRIPT_SSH_KEY_PATH`, `TUNNEL_SCRIPT_SSH_KNOWN_HOSTS_PATH`, `TUNNEL_SCRIPT_SSH_STRICT_HOST_KEY`, `TUNNEL_SCRIPT_SSH_REMOTE_PREFIX` | Key files live in git-ignored `bastion/ssh/`. |
 | Remote actions | `TUNNEL_REMOTE_ACTION_EXEC_MODE`, `TUNNEL_REMOTE_ACTION_TARGET_SSH_HOST`, `TUNNEL_REMOTE_ACTION_RELAY_SSH_REMOTE_PREFIX`, `TUNNEL_REMOTE_ACTION_SSH_HOST`, `TUNNEL_REMOTE_ACTION_SSH_USER`, `TUNNEL_REMOTE_ACTION_SSH_KEY_PATH`, `TUNNEL_REMOTE_ACTION_SSH_KNOWN_HOSTS_PATH`, `TUNNEL_REMOTE_ACTION_SSH_STRICT_HOST_KEY`, `TUNNEL_REMOTE_ACTION_TIMEOUT_MS`, `TUNNEL_REMOTE_ACTIONS_OPERATOR_PUBLIC_KEY`, `TUNNEL_OPERATOR_SSH_PUBLIC_KEY` | |
-| Frontend | `PUBLIC_SITE_HOST`, `PUBLIC_SITE_ORIGIN`, `REACT_APP_PUBLIC_VAPID_KEY`, `REACT_APP_BACKEND`, `REACT_APP_FDSNWS`, `REACT_APP_RS_FDSNWS`, `REACT_APP_RINGSERVER_WS`, `REACT_APP_PROD_HOSTS`, `REACT_APP_REMOTE_ACTION_REQUIRE_TUNNEL`, `REACT_APP_DEFAULT_RINGSERVER_USERNAME`, `REACT_APP_SEIS_DEMO`, `REACT_APP_SEIS_DEMO_URL`, `REACT_APP_VERSION`; production: `REACT_APP_GA_MEASUREMENT_ID`; deployment test: `REACT_APP_GA_MEASUREMENT_ID_DEV`, `REACT_APP_BACKEND_DEV`, `REACT_APP_RINGSERVER_WS_DEV` | These are read at container start by the current frontend image. |
+| Frontend runtime | `REACT_APP_*` browser overrides listed in `.env.example` | The frontend writes its public runtime settings at startup. The defaults are same-origin `/api`, `/fdsnws`, and `/ringserver/datalink`. Keep signing keys and credentials server-side. |
 | Geoserve database (production file only) | `DATALOAD_DIR`, `DB_ADMIN_USER`, `DB_ADMIN_PASSWORD` (**secret**), `DB_LOAD_TYPE`, `DB_NAME`, `DB_USER`, `DB_PASS` (**secret**), `DB_SCHEMA`, `DB_ADMIN_DSN`, `PGDATA`, `POSTGRES_PASSWORD` (**secret**) | Geoserve's own database, separate from the backend's (`PG_*`). `PGDATA` and the volume path both spell `postgresqsl`; keep them matching. |
 | Geoserve web service (production file only) | `DB_DSN`, `DB_USER`, `DB_PASS`, `DB_SCHEMA` | |
 | Compose itself | `COMPOSE_PROJECT_NAME` | Optional; see section 5. |
@@ -67,12 +68,12 @@ Variables exported in your shell override `.env`. Run Compose from a clean shell
 
 ## 4. Image inputs
 
-Set `EHUB_APP_TAG=staging` in the staging host's `.env` after promoting both application images. A nonempty `EHUB_BACKEND_IMAGE` or `EHUB_FRONTEND_IMAGE` takes precedence for that component. Clear any old component pins if both should follow the shared tag. Shell exports also take precedence over env-file assignments.
+Set `EHUB_DEPLOYMENT_ENV=staging` and `EHUB_APP_TAG=staging` in the staging host's `.env` after promoting both application images. A nonempty `EHUB_BACKEND_IMAGE` or `EHUB_FRONTEND_IMAGE` takes precedence for that component. Clear any old component pins if both should follow the shared tag. Shell exports also take precedence over env-file assignments.
 
 | Component | Standard Compose without an override or shared tag | Dep-test without an override or shared tag |
 | --- | --- | --- |
 | Backend and migration job | Set a shared tag or backend image. The legacy backend at `:latest` is incompatible. | `earthquake-hub-backend:dev` |
-| Frontend | `earthquake-hub-frontend:latest` | `earthquake-hub-frontend:dev` |
+| Frontend runtime | `REACT_APP_*` browser overrides listed in `.env.example` | The frontend writes its public runtime settings at startup. The defaults are same-origin `/api`, `/fdsnws`, and `/ringserver/datalink`. Keep signing keys and credentials server-side. |
 | Ringserver | `receiver-ringserver:latest` | `receiver-ringserver:latest` |
 
 All three images are in `ghcr.io/upri-earthquake/`. Only `EHUB_RINGSERVER_IMAGE` overrides ringserver. A production default of `:stable` requires an approved, compatible release pair.
@@ -103,7 +104,7 @@ The Compose files assume one stack per Docker host. Run staging on its own VM; d
 | Secrets | `.env`, `bastion/ssh/` keys, certificates, ringserver `auth/`, the Nginx tunnel path secret. | Generate new values. Separate signing keys stop staging tokens from working on production and the other way round. |
 | Image inputs | Use the recorded production digests. | Set `EHUB_APP_TAG=staging` and verify the promoted pair (section 4). |
 | Site name and TLS | `earthquake.up.edu.ph` and its certificate path are written into `https_data/nginx.d/nginx.conf`. | Needs its own site name and certificate. Keep staging values on the staging host; don't edit the production config for it. How staging provides its Nginx config is decided in the staging deployment task. |
-| Outgoing effects | Email, Google Analytics, sensor alert emails, USGS and FDSN queries. | Point email at a test inbox (for example Mailpit), use `REACT_APP_GA_MEASUREMENT_ID_DEV`, and set `ALERT_EMAIL_ADMIN_TO` to a team address, so staging never contacts real users. |
+| Outgoing effects | Email, Google Analytics, sensor alert emails, USGS and FDSN queries. | Point email at a test inbox (for example Mailpit), leave `REACT_APP_GA_MEASUREMENT_ID` empty unless staging has a dedicated test property, and set `ALERT_EMAIL_ADMIN_TO` to a team address, so staging never contacts real users. |
 
 ## 6. Validation commands
 
@@ -232,6 +233,15 @@ docker compose --env-file .dep-test.env -f docker-compose.dep-test.yml \
 ./scripts/setup-commons.sh standard init
 docker compose up -d --wait nginx-proxy ringserver geoserve-db geoserve-ws wstunnel-server
 ```
+
+Set `EHUB_DEPLOYMENT_ENV` before setup. For existing deployments, move
+`REACT_APP_GA_MEASUREMENT_ID_DEV` to `REACT_APP_GA_MEASUREMENT_ID` only if
+analytics should be enabled on that host. Use `REACT_APP_BACKEND` or
+`REACT_APP_RINGSERVER_WS` for explicit dep-test overrides. Recreate the
+frontend container after changing runtime settings. Test the same frontend
+digest in dep-test and with standard Commons staging and production-like
+settings. Record the compatible Commons revision, backend and frontend
+digests, and previous working revision and digests for rollback.
 
 Run the startup command only after setup succeeds. `init` prepares the upload directory, creates or reuses the stack's PostgreSQL volume, waits for PostgreSQL, and runs Knex from the selected backend image. It checks upload access as the image's default user. It changes only the directory itself when permissions need repair. Review existing nested file permissions separately if a restored mount uses a different owner.
 

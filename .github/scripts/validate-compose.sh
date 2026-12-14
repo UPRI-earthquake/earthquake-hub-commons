@@ -177,6 +177,15 @@ for file in "${COMPOSE_FILES[@]}"; do
 done
 [[ $image_checks_ok -eq 1 ]] && echo "   ok: fixture passes; unset, :latest and a MongoDB digest are rejected"
 
+echo "== Deployment identity is required and reaches both app containers"
+for file in "${COMPOSE_FILES[@]}"; do
+  if EHUB_DEPLOYMENT_ENV= EHUB_APP_TAG=staging docker compose -f "$file" --env-file "$ENV_EXAMPLE" config --quiet 2>"$work/required.err"; then
+    fail "${file}: Compose accepted an empty EHUB_DEPLOYMENT_ENV"
+  elif ! grep -q 'EHUB_DEPLOYMENT_ENV' "$work/required.err"; then
+    fail "${file}: expected a missing deployment identity error"
+  fi
+done
+
 echo "== Backend variables: ${TEST_FILE} matches ${PROD_FILE}; database setup is explicit"
 if [[ -s "$work/$PROD_FILE.json" && -s "$work/$TEST_FILE.json" ]]; then
   if py="$(find_python)"; then
@@ -214,6 +223,14 @@ for label, (backend, postgres) in SERVICES.items():
                         ("PG_PASSWORD", "POSTGRES_PASSWORD")):
         if b_env.get(key) != pg_env.get(pg_key):
             errors.append(f"{label}: backend and PostgreSQL must agree on {key}")
+    frontend = backend.replace("backend", "frontend")
+    f_env = services.get(frontend, {}).get("environment", {})
+    if b_env.get("EHUB_DEPLOYMENT_ENV") != "development" or f_env.get("EHUB_DEPLOYMENT_ENV") != "development":
+        errors.append(f"{label}: both app containers must receive deployment identity")
+    for key, default in (("REACT_APP_BACKEND", "/api"), ("REACT_APP_FDSNWS", "/fdsnws"),
+                         ("REACT_APP_RINGSERVER_WS", "/ringserver/datalink")):
+        if f_env.get(key) != default:
+            errors.append(f"{label}: {key} must default to {default}")
     dependencies = services[backend].get("depends_on") or {}
     if b_env.get("PG_HOST") != postgres or dependencies.get(postgres, {}).get("condition") != "service_healthy":
         errors.append(f"{label}: backend must use and wait for {postgres}")

@@ -57,6 +57,9 @@ class Stack:
         ).stdout)
         self.services = model["services"]
         self.backend = self.services[self.backend_name]
+        self.deployment_env = self.backend["environment"]["EHUB_DEPLOYMENT_ENV"]
+        if self.deployment_env not in ("development", "staging", "production"):
+            raise ValueError("EHUB_DEPLOYMENT_ENV must be development, staging, or production.")
         self.pg_env = {key: self.backend["environment"][key] for key in PG_KEYS}
         self.pg_name = self.pg_env["PG_HOST"]
         self.volumes = model["volumes"]

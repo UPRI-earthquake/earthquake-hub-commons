@@ -35,24 +35,16 @@ services:
   earthquake-hub-frontend-dep-test:
     container_name: earthquake-hub-frontend-dep-test
     environment:
-      REACT_APP_PUBLIC_VAPID_KEY: ${REACT_APP_PUBLIC_VAPID_KEY:-}
-      # If REACT_APP_BACKEND is unset, derive from PUBLIC_SITE_ORIGIN.
-      # Example: PUBLIC_SITE_ORIGIN=https://ehub.local -> https://ehub.local/api
-      REACT_APP_BACKEND: ${REACT_APP_BACKEND:-${PUBLIC_SITE_ORIGIN}/api}
-      REACT_APP_BACKEND_DEV: ${REACT_APP_BACKEND_DEV:-}
-      # If unset, use same site domain through nginx proxy.
-      REACT_APP_FDSNWS: ${REACT_APP_FDSNWS:-https://${PUBLIC_SITE_HOST}/fdsnws}
+      EHUB_DEPLOYMENT_ENV: ${EHUB_DEPLOYMENT_ENV:?Set EHUB_DEPLOYMENT_ENV to development, staging, or production}
+      REACT_APP_BACKEND: ${REACT_APP_BACKEND:-/api}
+      REACT_APP_FDSNWS: ${REACT_APP_FDSNWS:-/fdsnws}
       REACT_APP_RS_FDSNWS: ${REACT_APP_RS_FDSNWS:-}
-      # If unset, use same site domain through nginx proxy.
-      REACT_APP_RINGSERVER_WS: ${REACT_APP_RINGSERVER_WS:-wss://${PUBLIC_SITE_HOST}/ringserver/datalink}
-      REACT_APP_RINGSERVER_WS_DEV: ${REACT_APP_RINGSERVER_WS_DEV:-}
-      REACT_APP_PROD_HOSTS: ${REACT_APP_PROD_HOSTS:-${PUBLIC_SITE_HOST}}
+      REACT_APP_RINGSERVER_WS: ${REACT_APP_RINGSERVER_WS:-/ringserver/datalink}
+      REACT_APP_PUBLIC_VAPID_KEY: ${REACT_APP_PUBLIC_VAPID_KEY:-}
+      REACT_APP_GA_MEASUREMENT_ID: ${REACT_APP_GA_MEASUREMENT_ID:-}
       REACT_APP_REMOTE_ACTION_REQUIRE_TUNNEL: ${REACT_APP_REMOTE_ACTION_REQUIRE_TUNNEL:-}
       REACT_APP_DEFAULT_RINGSERVER_USERNAME: ${REACT_APP_DEFAULT_RINGSERVER_USERNAME:-}
-      REACT_APP_SEIS_DEMO: ${REACT_APP_SEIS_DEMO:-}
-      REACT_APP_SEIS_DEMO_URL: ${REACT_APP_SEIS_DEMO_URL:-}
       REACT_APP_VERSION: ${REACT_APP_VERSION:-}
-      REACT_APP_GA_MEASUREMENT_ID_DEV: ${REACT_APP_GA_MEASUREMENT_ID_DEV:-}
     image: "${EHUB_FRONTEND_IMAGE:-ghcr.io/upri-earthquake/earthquake-hub-frontend:${EHUB_APP_TAG:-dev}}"
     depends_on:
       - "earthquake-hub-backend-dep-test"
@@ -68,6 +60,7 @@ services:
     container_name: earthquake-hub-backend-dep-test
     environment: # load env vars from docker compose --env-file
       NODE_ENV: production
+      EHUB_DEPLOYMENT_ENV: ${EHUB_DEPLOYMENT_ENV:?Set EHUB_DEPLOYMENT_ENV to development, staging, or production}
       # PostgreSQL (ehub-postgres-dep-test). Setup uses this same connection.
       PG_HOST: ehub-postgres-dep-test
       PG_PORT: 5432
