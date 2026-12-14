@@ -179,7 +179,7 @@ done
 
 echo "== Deployment identity is required and reaches both app containers"
 for file in "${COMPOSE_FILES[@]}"; do
-  if EHUB_DEPLOYMENT_ENV= EHUB_APP_TAG=staging docker compose -f "$file" --env-file "$ENV_EXAMPLE" config --quiet 2>"$work/required.err"; then
+  if EHUB_DEPLOYMENT_ENV='' EHUB_APP_TAG=staging docker compose -f "$file" --env-file "$ENV_EXAMPLE" config --quiet 2>"$work/required.err"; then
     fail "${file}: Compose accepted an empty EHUB_DEPLOYMENT_ENV"
   elif ! grep -q 'EHUB_DEPLOYMENT_ENV' "$work/required.err"; then
     fail "${file}: expected a missing deployment identity error"

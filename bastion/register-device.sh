@@ -132,7 +132,7 @@ registry_user_in_use_by_active_excluding_device() {
 port_currently_listening() {
   local candidate="$1"
   if command -v ss >/dev/null 2>&1; then
-    ss -lnt "sport = :$candidate" 2>/dev/null | awk 'NR > 1 {print}' | grep -q .
+    ss -lnt "sport = :$candidate" 2>/dev/null | awk 'NR > 1 {print}' | grep . >/dev/null
     return $?
   fi
   return 1
