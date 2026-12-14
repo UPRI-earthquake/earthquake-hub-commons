@@ -1,6 +1,2 @@
-Deprecated==1.2.13
-numpy==1.22.1
-packaging==21.3
-pyparsing==3.0.6
-wrapt==1.13.3
+# SeisComP provides its SDK and native dependencies on the host.
 requests==2.31.0

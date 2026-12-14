@@ -12,7 +12,7 @@ This repository integrates all the essential programs necessary for hosting a ci
 - If the backend global secret is unset, per-device credentials still work and legacy proxy-only access remains backward compatible for devices that have not synced a credential yet.
 
 ## Deployment Testing
-Follow the instructions on Server Deployment via Docker Compose in our [documentation](https://upri-earthquake.github.io/ehub-commons).
+Use the [Commons runbook](docs/deployment-runbook.md#first-install-and-normal-startup) to prepare the database and upload directory before starting dep-test or standard Commons.
 
 ## Deployment Configuration and Validation
 - [docs/deployment-runbook.md](docs/deployment-runbook.md): prerequisites, environment variable names, image inputs, staging isolation, health checks, troubleshooting and rollback.

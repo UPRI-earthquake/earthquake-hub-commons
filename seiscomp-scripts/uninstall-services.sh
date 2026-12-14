@@ -2,9 +2,7 @@
 
 set -e
 
-SCRIPTS_DIR=$(dirname "$(readlink -f "$0")")
 
-SERVICES_DIR="$SCRIPTS_DIR/service-units"
 LIST_OF_SERVICES="event-messaging-proxy.service pick-messaging-proxy.service"
 
 # Stop and disable each service

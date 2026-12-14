@@ -18,9 +18,9 @@ cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 
 # Scripts on the deployment path are held to shellcheck warnings; the others
 # to errors only (their existing warnings are listed in docs/deployment-audit.md).
-STRICT_PATHS='^(bastion|ringserver-configs|\.github/scripts)/'
+STRICT_PATHS='^(bastion|ringserver-configs|scripts|seiscomp-scripts|\.github/scripts)/'
 # Run directly by Compose (entrypoint) or by the backend over SSH.
-EXECUTABLE_PATHS='^(bastion|ringserver-configs)/.*\.sh$'
+EXECUTABLE_PATHS='^(bastion|ringserver-configs|scripts|seiscomp-scripts)/.*\.sh$'
 SHELLCHECK_IMAGE="${SHELLCHECK_IMAGE:-koalaman/shellcheck:stable}"
 
 failures=0

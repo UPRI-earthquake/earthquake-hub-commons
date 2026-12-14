@@ -34,6 +34,34 @@ host_path() {
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 
+if [[ $# -eq 0 ]]; then
+  for mode in tls bootstrap; do
+    mkdir -p "$work/generated-$mode"
+    python3 - "$mode" > "$work/generated-$mode/nginx.conf" <<'PYTHON'
+import sys
+sys.path.insert(0, "scripts")
+from commons_edge import render_config
+
+config = render_config(
+    {"PUBLIC_SITE_HOST": "staging.example.test", "EHUB_TLS_CERT_NAME": "cert.example.test",
+     "EHUB_FDSNWS_UPSTREAM": "archive.example.test:8080"},
+    "api/ws-tunnel/test-suffix", bootstrap=(sys.argv[1] == "bootstrap"),
+)
+assert "server_name staging.example.test;" in config
+if sys.argv[1] == "tls":
+    assert "live/cert.example.test/fullchain.pem" in config
+    assert "http://archive.example.test:8080/fdsnws/" in config
+    assert "$host" in config and "$request_uri" in config
+    assert "<SECRET>" not in config
+else:
+    assert "listen 443" not in config
+    assert "proxy_pass" not in config
+print(config)
+PYTHON
+    CONF_DIRS+=("$work/generated-$mode")
+  done
+fi
+
 # One throwaway key pair, copied to every certificate path the configs name.
 # host_path: on Windows the openssl found first may be a native build that cannot open /tmp paths.
 if ! openssl_out="$(openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj "/CN=nginx-ci" \

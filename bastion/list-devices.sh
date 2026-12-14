@@ -26,7 +26,7 @@ tunnel_listener_state() {
     return 0
   fi
   if command -v ss >/dev/null 2>&1; then
-    if ss -lnt "sport = :$port" 2>/dev/null | awk 'NR > 1 {print}' | grep -Eq "127\\.0\\.0\\.1:${port}\\b"; then
+    if ss -lnt "sport = :$port" 2>/dev/null | awk 'NR > 1 {print}' | grep -E "127\\.0\\.0\\.1:${port}\\b" >/dev/null; then
       echo "up"
       return 0
     fi

@@ -3,6 +3,50 @@
 This directory contains host-side SeisComP helper scripts used by the
 Earthquake Hub deployment.
 
+## Host proxy setup
+
+Use the existing SeisComP installation and the dedicated runtime user.
+Set the path, user, and the private Commons backend origin explicitly. The
+public Nginx route blocks pick/event submissions. When staging consumes a
+deployed SeedLink upstream, its proxy destination must still be the staging
+backend. The selected Python executable must match the installed SeisComP SDK.
+
+```sh
+export SEISCOMP_ROOT=/opt/seiscomp
+export SEISCOMP_SERVICE_USER=sysop
+export SEISCOMP_HUB_API_ORIGIN=http://<private-hub-api>:5000
+# Optional for installations that use a specific SDK-compatible interpreter.
+# export SEISCOMP_PYTHON=/usr/bin/python3
+./seiscomp-scripts/install-services.sh --check
+./seiscomp-scripts/install-services.sh --apply
+```
+
+The apply step installs dependencies, saves the old unit files, and enables
+and restarts both proxy services. Run it from a persistent checkout during
+the host maintenance window. Record the backup directory printed by the
+installer. Verify both unit states, a known SeedLink stream, pick and event
+delivery to the intended backend, and an FDSNWS read for a known NSLC and UTC
+window. Use the backend and proxy logs without sharing payloads or credentials.
+
+## Archive host check
+
+Identify the current archive writer, exported filesystem, mountpoint, and
+access mode with the storage operator. The documented archive writer and its
+unit must be confirmed on the host before replacing them. On the SeisComP
+host, check the exact mount identity before enabling a writer or using an
+archive as an FDSNWS source:
+
+```sh
+./scripts/check-archive-mount.sh /mnt/<archive> '<storage-host>:<export>' ro
+```
+
+Use `rw` for the authorized archive writer. Keep staging read-only or
+non-archiving unless a separate staging write target is approved. When
+installing a new writer unit, couple it to the verified mount and separately
+test a known historical FDSNWS window, recent archive freshness, and storage
+capacity. The mount check reads the kernel mount table and can run before
+any service changes.
+
 ## Auto Inventory Import
 
 `inventory_import.py` imports Raspberry Shake StationXML metadata into a

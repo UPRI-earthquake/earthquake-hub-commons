@@ -1,7 +1,6 @@
 name: CI
 
-# Static validation only. These jobs never deploy, publish images, use
-# repository secrets, or connect to any server.
+# Static validation runs on changes. The optional manual smoke job runs on its own runner.
 
 on:
   pull_request:
@@ -9,6 +8,13 @@ on:
   push:
     branches: [dev, staging, main]
   workflow_dispatch:
+    inputs:
+      frontend_image:
+        description: "Optional pinned GHCR frontend image for a disposable dep-test"
+        type: string
+      backend_image:
+        description: "Optional pinned GHCR backend image for a disposable dep-test"
+        type: string
 
 permissions:
   contents: read
@@ -67,3 +73,50 @@ jobs:
 
       - name: Check scripts, YAML and committed files
         run: bash .github/scripts/validate-static.sh
+
+
+  candidate-smoke:
+    name: Pinned candidate dep-test
+    if: github.event_name == 'workflow_dispatch' && (inputs.frontend_image != '' || inputs.backend_image != '')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      EHUB_FRONTEND_IMAGE: ${{ inputs.frontend_image }}
+      EHUB_BACKEND_IMAGE: ${{ inputs.backend_image }}
+      COMPOSE_PROJECT_NAME: ehub-candidate-smoke
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: First install, repeat install, and verify runtime settings
+        run: |
+          set -euo pipefail
+          [[ $EHUB_FRONTEND_IMAGE =~ ^ghcr.io/upri-earthquake/earthquake-hub-frontend(:[A-Za-z0-9._-]+)?@sha256:[a-f0-9]{64}$ ]]
+          [[ $EHUB_BACKEND_IMAGE =~ ^ghcr.io/upri-earthquake/earthquake-hub-backend(:[A-Za-z0-9._-]+)?@sha256:[a-f0-9]{64}$ ]]
+          cp .env.example .dep-test.env
+          export PUBLIC_SITE_HOST=ehub.local
+          export PUBLIC_SITE_ORIGIN=https://ehub.local
+          export PG_PASSWORD="$(openssl rand -hex 24)"
+          export EMAIL_HOST=127.0.0.1 ENRICHMENT_RUN_ON_STARTUP=false
+          certdir=https_data/certbot/conf/live/ehub.local
+          mkdir -p "$certdir" https_data/certbot/www
+          openssl req -x509 -nodes -newkey rsa:2048 -days 1 -subj /CN=ehub.local \
+            -addext subjectAltName=DNS:ehub.local,IP:127.0.0.1 \
+            -keyout "$certdir/ehub.local-key.pem" -out "$certdir/ehub.local.pem"
+          cat > smoke-ports.yml <<'YAML'
+          services:
+            nginx-proxy-dep-test:
+              ports: !override ["127.0.0.1:18443:443"]
+            ringserver-dep-test:
+              ports: !reset []
+          YAML
+          smoke() {
+            docker compose --env-file .dep-test.env -f docker-compose.dep-test.yml -f smoke-ports.yml "$@"
+          }
+          trap 'smoke down' EXIT
+          ./scripts/setup-commons.sh dep-test init
+          ./scripts/setup-commons.sh dep-test init
+          smoke up -d --wait --wait-timeout 90 nginx-proxy-dep-test ringserver-dep-test
+          SSL_CERT_FILE="$certdir/ehub.local.pem" ./scripts/setup-commons.sh dep-test verify --origin https://127.0.0.1:18443
+          curl --cacert "$certdir/ehub.local.pem" -fsS \
+            'https://127.0.0.1:18443/api/eq-events?startTime=1970-01-01&endTime=2100-01-01'

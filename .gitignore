@@ -33,3 +33,6 @@ seiscomp-scripts/service-units/*.service
 
 # Python virtualenv (created by `seiscomp-scripts/install-services.sh`)
 seiscomp-scripts/.venv/
+
+# Environment-specific Nginx output
+https_data/nginx.generated/
