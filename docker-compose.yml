@@ -267,6 +267,8 @@ services:
         target: /var/lib/postgresql
     expose:
       - "5432"
+    ports:
+      - "127.0.0.1:5432:5432"
     healthcheck:
       # TCP check: the temporary server used during first-start init listens on the socket only
       test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
