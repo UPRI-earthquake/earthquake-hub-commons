@@ -68,12 +68,12 @@ Variables exported in your shell override `.env`. Run Compose from a clean shell
 
 ## 4. Image inputs
 
-Set `EHUB_DEPLOYMENT_ENV=staging` and `EHUB_APP_TAG=staging` in the staging host's `.env` after promoting both application images. A nonempty `EHUB_BACKEND_IMAGE` or `EHUB_FRONTEND_IMAGE` takes precedence for that component. Clear any old component pins if both should follow the shared tag. Shell exports also take precedence over env-file assignments.
+Set `EHUB_DEPLOYMENT_ENV=staging` and `EHUB_APP_TAG=staging` in the staging host's `.env` after promoting both application images. A nonempty `EHUB_BACKEND_IMAGE` or `EHUB_FRONTEND_IMAGE` takes precedence for that component. Use the staging tag to resolve the candidate digests, then put the exact image references in the host configuration. Shell exports take precedence over env-file assignments.
 
 | Component | Standard Compose without an override or shared tag | Dep-test without an override or shared tag |
 | --- | --- | --- |
 | Backend and migration job | Set a shared tag or backend image. The legacy backend at `:latest` is incompatible. | `earthquake-hub-backend:dev` |
-| Frontend runtime | `REACT_APP_*` browser overrides listed in `.env.example` | The frontend writes its public runtime settings at startup. The defaults are same-origin `/api`, `/fdsnws`, and `/ringserver/datalink`. Keep signing keys and credentials server-side. |
+| Frontend | `earthquake-hub-frontend:latest` | `earthquake-hub-frontend:dev` |
 | Ringserver | `receiver-ringserver:latest` | `receiver-ringserver:latest` |
 
 All three images are in `ghcr.io/upri-earthquake/`. Only `EHUB_RINGSERVER_IMAGE` overrides ringserver. A production default of `:stable` requires an approved, compatible release pair.
@@ -103,12 +103,81 @@ The Compose files assume one stack per Docker host. Run staging on its own VM; d
 | Data | External volume `ehub-postgres-data` (and the legacy `earthquake-hub-mongodb-data`), `UPLOAD_HOST_DIR`, `ringserver-configs/{ring.conf,ring,auth}`, `../hazdev-geoserve-ws/data/`, `bastion/ssh/`. | Staging's own copies. Never mount production volumes or directories. Copying production data (it holds user accounts) needs separate approval. |
 | Secrets | `.env`, `bastion/ssh/` keys, certificates, ringserver `auth/`, the Nginx tunnel path secret. | Generate new values. Separate signing keys stop staging tokens from working on production and the other way round. |
 | Image inputs | Use the recorded production digests. | Set `EHUB_APP_TAG=staging` and verify the promoted pair (section 4). |
-| Site name and TLS | `earthquake.up.edu.ph` and its certificate path are written into `https_data/nginx.d/nginx.conf`. | Needs its own site name and certificate. Keep staging values on the staging host; don't edit the production config for it. How staging provides its Nginx config is decided in the staging deployment task. |
+| Site name and TLS | `earthquake.up.edu.ph` and its certificate path are written into `https_data/nginx.d/nginx.conf`. | Use the rendered configuration below with a staging site name, certificate, and FDSNWS upstream. |
 | Outgoing effects | Email, Google Analytics, sensor alert emails, USGS and FDSN queries. | Point email at a test inbox (for example Mailpit), leave `REACT_APP_GA_MEASUREMENT_ID` empty unless staging has a dedicated test property, and set `ALERT_EMAIL_ADMIN_TO` to a team address, so staging never contacts real users. |
+
+### First staging edge and certificate
+
+Set these values in the standard host `.env`. Retain the environment-specific
+inputs from the release record and use a separate GeoServe data directory.
+
+```dotenv
+EHUB_DEPLOYMENT_ENV=staging
+PUBLIC_SITE_HOST=staging-earthquake.up.edu.ph
+PUBLIC_SITE_ORIGIN=https://${PUBLIC_SITE_HOST}
+EHUB_NGINX_CONFIG_DIR=./https_data/nginx.generated
+EHUB_FDSNWS_UPSTREAM=host.docker.internal:8080
+```
+
+The renderer uses the tracked Nginx configuration as the routing reference
+and writes a private `https_data/nginx.generated/nginx.conf`. Use
+`EHUB_TLS_CERT_NAME` only when the certificate directory differs from the site
+name. A real `TUNNEL_WSS_PATH_PREFIX` enables the tunnel route in the rendered
+edge. With the example value, the route remains disabled.
+
+For a network-restricted staging site, place the certificate and key under
+`https_data/certbot/conf/live/<site>/` using the team's approved certificate
+issuance and distribution process. Confirm DilNet/VPN access controls before
+publishing the bindings. When public HTTP-01 challenges are explicitly
+supported, the initial edge can serve only ACME challenges on port 80:
+
+```sh
+./scripts/setup-commons.sh standard bootstrap-edge
+docker compose up -d --no-deps nginx-proxy
+docker compose run --rm certbot certonly --webroot -w /var/www/certbot -d <site>
+```
+
+After certificate issuance, select the pinned images for all standard
+services in `.env`. The setup preflight rejects unnamed digests and a stale
+TLS render on staging or production. On an initialized host, start the app
+and validate the new Nginx config before restarting or reloading the edge.
+
+```sh
+./scripts/setup-commons.sh standard render-edge
+./scripts/setup-commons.sh standard preflight
+./scripts/setup-commons.sh standard init
+docker compose up -d --wait ringserver geoserve-ws wstunnel-server ehub-frontend
+# Use exec when the bootstrap container already owns the edge address.
+if [ -n "$(docker compose ps --status running -q nginx-proxy)" ]; then
+  docker compose exec -T nginx-proxy nginx -t
+else
+  docker compose run --rm --no-deps nginx-proxy nginx -t
+fi
+docker compose up -d --wait nginx-proxy
+docker compose exec nginx-proxy nginx -s reload
+./scripts/setup-commons.sh standard verify --origin https://<site>
+```
+
+For renewals, use the approved renewal mechanism and test then reload Nginx
+after new certificates are installed. With Certbot webroot, run
+`docker compose run --rm certbot renew` from the host's existing scheduler.
+The health verification uses the host's normal TLS trust. It checks fresh
+browser config, API readiness, and a GeoServe place lookup. Verify SSE,
+DataLink, FDSNWS, and host services during acceptance.
+
+### GeoServe
+
+Standard Commons uses the packaged GeoServe web and database images, with
+data under `EHUB_GEOSERVE_DATA_DIR` (`dataload` and `pgdata`). Populate or
+restore those directories using the release's approved GeoServe dataset and
+compatible database build before starting the services. Moving an existing
+deployment requires recording and reusing its current data paths and pins.
+Dep-test includes GeoServe through `--profile geoserve` when needed. The
+standard `verify` command tests the actual lookup from the backend network.
 
 ## 6. Validation commands
 
-CI runs three read-only scripts on every pull request to `dev`, `staging` or `main`, and on pushes to those branches. Run them locally before opening a pull request:
+CI runs three read-only scripts on pull requests and pushes to `dev`, `staging`, and `main`. After candidate images are published, manually dispatch CI with both pinned app images to exercise a disposable dep-test first install, repeat install, readiness, and event read. Run the static checks locally before opening a pull request:
 
 ```bash
 bash .github/scripts/validate-compose.sh   # CI job "Compose config"
@@ -188,9 +257,9 @@ Store the record outside the repository directory, where only operators can read
 cd <commons checkout>
 git rev-parse HEAD                                   # configuration commit
 git status --short                                   # local edits that git doesn't hold
-for c in ehub-frontend ehub-backend ringserver; do   # running image digests
-  img="$(docker inspect --format '{{.Config.Image}}' "$c")"
-  echo "$c $img $(docker image inspect --format '{{join .RepoDigests " "}}' "$img")"
+for c in ehub-frontend ehub-backend ringserver nginx-proxy ehub-postgres geoserve-db geoserve-ws wstunnel-server; do
+  img="$(docker inspect --format '{{.Image}}' "$c")"
+  echo "$c $img $(docker image inspect --format '{{json .RepoDigests}}' "$img")"
 done
 mkdir -p -m 700 ~/ehub-backups
 install -m 600 .env ~/ehub-backups/env-$(date +%Y%m%d-%H%M)   # private copy of .env
@@ -304,7 +373,7 @@ The API is down from step 2 until step 5 passes, so plan a maintenance window. T
    )
    ```
 
-   Continue to step 4 only after the command succeeds and prints the verified backup path. On failure, leave the backend stopped and investigate before retrying this step. The candidate image is already selected, so starting the backend here could run the candidate migrations without a verified backup.
+   Continue to step 4 only after the command succeeds and prints the verified backup path. On failure, leave the backend stopped and investigate before retrying this step. The candidate image is already selected, so continue only once the verified backup exists and the schema state is known.
 4. **Migrate with the candidate, on its own.**
 
    ```bash

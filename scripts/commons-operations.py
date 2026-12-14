@@ -7,6 +7,9 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+from urllib.error import URLError
+
+import commons_edge
 
 ROOT = Path(__file__).resolve().parent.parent
 BACKEND_REPO = "https://github.com/UPRI-earthquake/earthquake-hub-backend.git"
@@ -53,7 +56,7 @@ class Stack:
             self.compose_env.pop(key, None)
         self.compose = ("docker", "compose", "--env-file", env_file, "-f", file)
         model = json.loads(self.compose_run(
-            "--profile", "legacy-mongodb", "config", "--format", "json", capture=True,
+            "--profile", "legacy-mongodb", "--profile", "certificates", "config", "--format", "json", capture=True,
         ).stdout)
         self.services = model["services"]
         self.backend = self.services[self.backend_name]
@@ -192,12 +195,23 @@ def main():
     parser.add_argument("operation", choices=("setup", "copy"))
     parser.add_argument("stack", choices=STACKS)
     parser.add_argument("action")
+    parser.add_argument("--origin", help="HTTPS origin to use for verify")
     args = parser.parse_args()
-    actions = ("init", "migrate-schema") if args.operation == "setup" else ("plan", "apply")
+    actions = ("init", "migrate-schema", "preflight", "bootstrap-edge", "render-edge", "verify") if args.operation == "setup" else ("plan", "apply")
     if args.action not in actions:
         parser.error(f"{args.operation} requires one of: {', '.join(actions)}")
     try:
         stack = Stack(args.stack)
+        if args.action == "preflight":
+            return commons_edge.preflight(stack)
+        if args.action == "verify":
+            if not args.origin:
+                parser.error("verify requires --origin")
+            return commons_edge.verify(stack, args.origin)
+        if args.action in {"bootstrap-edge", "render-edge"}:
+            if args.stack != "standard":
+                parser.error("edge rendering is available for standard Commons")
+            return commons_edge.write_edge(stack, bootstrap=args.action == "bootstrap-edge")
         lock_path = Path(tempfile.gettempdir()) / f"commons-{os.getuid()}-{stack.network}.lock"
         with lock_path.open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -210,7 +224,7 @@ def main():
     except subprocess.CalledProcessError as error:
         # Avoid echoing arbitrary subprocess arguments or rendered configuration.
         parser.exit(1, f"Command failed (exit {error.returncode}). See the output above.\n")
-    except (OSError, KeyError, ValueError) as error:
+    except (OSError, KeyError, ValueError, URLError) as error:
         parser.exit(1, f"{error}\n")
 
 

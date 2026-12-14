@@ -4,7 +4,12 @@
 services:
   nginx-proxy:
     container_name: nginx-proxy
-    image: "nginx:stable"
+    image: "${EHUB_NGINX_IMAGE:-nginx:stable}"
+    environment:
+      PUBLIC_SITE_HOST: ${PUBLIC_SITE_HOST}
+      PUBLIC_SITE_ORIGIN: ${PUBLIC_SITE_ORIGIN}
+      EHUB_TLS_CERT_NAME: ${EHUB_TLS_CERT_NAME:-${PUBLIC_SITE_HOST}}
+      EHUB_FDSNWS_UPSTREAM: ${EHUB_FDSNWS_UPSTREAM:-host.docker.internal:8080}
     depends_on:
       - "ehub-backend"
       - "ehub-frontend"
@@ -17,13 +22,12 @@ services:
     extra_hosts:
        - "host.docker.internal:host-gateway"
     volumes:
-      - ./https_data/nginx.d:/etc/nginx/conf.d:ro              # Mount read-only access to nginx conf file.
-                                                               # NOTE: Edit nginx.conf in this dir to reflect correct domain name of your server
+      - ${EHUB_NGINX_CONFIG_DIR:-./https_data/nginx.d}:/etc/nginx/conf.d:ro              # Mount read-only access to nginx conf file.
       - ./https_data/certbot/www:/var/www/certbot:ro           # Certbot will write a token in this dir, served by nginx on well-known/acme-challenge/:80 route
       - ./https_data/certbot/conf:/etc/nginx/ssl:ro            # Certbot will write the certs into this (/etc/nginx/ssl), used by nginx as ssl_certificate and ssl_certificate_key under the directory /etc/nginx/ssl/live/<domain-name>/<fullchain-or-privkey>.pem;
 
   wstunnel-server:
-    image: ghcr.io/erebe/wstunnel:${WSTUNNEL_SERVER_VERSION:-v10.5.2}
+    image: "${EHUB_WSTUNNEL_IMAGE:-ghcr.io/erebe/wstunnel:${WSTUNNEL_SERVER_VERSION:-v10.5.2}}"
     container_name: wstunnel-server
     volumes:
       - ./wstunnel-restrictions.yaml:/home/app/wstunnel-restrictions.yaml:ro
@@ -39,7 +43,8 @@ services:
     network_mode: host
 
   certbot:
-    image: certbot/certbot
+    image: "${EHUB_CERTBOT_IMAGE:-certbot/certbot}"
+    profiles: [certificates]
     volumes:
       - ./https_data/certbot/conf:/etc/letsencrypt:rw          # Run the following command to renew the certificates:
       - ./https_data/certbot/www:/var/www/certbot:rw           #   docker compose run --rm certbot renew
@@ -54,7 +59,6 @@ services:
       REACT_APP_RINGSERVER_WS: ${REACT_APP_RINGSERVER_WS:-/ringserver/datalink}
       REACT_APP_PUBLIC_VAPID_KEY: ${REACT_APP_PUBLIC_VAPID_KEY:-}
       REACT_APP_GA_MEASUREMENT_ID: ${REACT_APP_GA_MEASUREMENT_ID:-}
-      REACT_APP_REMOTE_ACTION_REQUIRE_TUNNEL: ${REACT_APP_REMOTE_ACTION_REQUIRE_TUNNEL:-}
       REACT_APP_DEFAULT_RINGSERVER_USERNAME: ${REACT_APP_DEFAULT_RINGSERVER_USERNAME:-}
       REACT_APP_VERSION: ${REACT_APP_VERSION:-}
     image: "${EHUB_FRONTEND_IMAGE:-ghcr.io/upri-earthquake/earthquake-hub-frontend:${EHUB_APP_TAG:-latest}}"
@@ -246,7 +250,7 @@ services:
   # use `docker exec -it ehub-postgres psql -U <PG_USER> -d <PG_DATABASE>` for admin access.
   ehub-postgres:
     container_name: ehub-postgres
-    image: "postgis/postgis:18-3.6"
+    image: "${EHUB_POSTGRES_IMAGE:-postgis/postgis:18-3.6}"
     environment:
       # The user and database are created only on the first start of an empty volume.
       POSTGRES_DB: ${PG_DATABASE:?set PG_DATABASE in .env}
@@ -310,17 +314,9 @@ services:
       app-network:
         ipv4_address: 172.21.0.5
 
-# TODO: Add admin-frontend
-# TODO: Add admin-backend
-
-# Geoserve is used to convert (long, lat) to city-names.
-# The images are available as bare-metal builds in the server
-
+  # Install the venue dataset separately and keep database files outside the checkout.
   geoserve-db:
-    build:
-      context: ../hazdev-geoserve-ws
-      dockerfile: Dockerfile-db
-    image: "usgs/hazdev-geoserve-db:latest"
+    image: "${EHUB_GEOSERVE_DB_IMAGE:-usgs/hazdev-geoserve-db:latest}"
     environment:
       - DATALOAD_DIR=${DATALOAD_DIR}
       - DB_ADMIN_USER=${DB_ADMIN_USER}
@@ -334,28 +330,28 @@ services:
       - PGDATA=${PGDATA}
       - POSTGRES_PASSWORD=${POSTGRES_PASSWORD}
     volumes:
-      # volume to store downloaded data files
-      - ../hazdev-geoserve-ws/data/dataload:/tmp/dataload
-      # volume to store database data files
-      - ../hazdev-geoserve-ws/data/pgdata:/var/lib/postgresqsl/data/pgdata
+      - ${EHUB_GEOSERVE_DATA_DIR:-../hazdev-geoserve-ws/data}/dataload:/tmp/dataload
+      - ${EHUB_GEOSERVE_DATA_DIR:-../hazdev-geoserve-ws/data}/pgdata:/var/lib/postgresqsl/data/pgdata
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -h 127.0.0.1 -U "$$DB_ADMIN_USER" -d "$$DB_NAME"']
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
     networks:
       app-network:
         ipv4_address: 172.21.0.6
 
   geoserve-ws:
-    build:
-      context: ../hazdev-geoserve-ws
-      dockerfile: Dockerfile-ws
-    image: "usgs/hazdev-geoserve-ws:latest"
+    image: "${EHUB_GEOSERVE_WS_IMAGE:-usgs/hazdev-geoserve-ws:latest}"
     environment:
       - DB_DSN=${DB_DSN}
       - DB_USER=${DB_USER}
       - DB_PASS=${DB_PASS}
       - DB_SCHEMA=${DB_SCHEMA}
-    volumes:
-      # volumes for local dev
-      - ../hazdev-geoserve-ws/src/htdocs:/var/www/apps/hazdev-geoserve-ws/htdocs
-      - ../hazdev-geoserve-ws/src/lib:/var/www/apps/hazdev-geoserve-ws/lib
+    depends_on:
+      geoserve-db:
+        condition: service_healthy
     expose:
       - "80"
     networks:
