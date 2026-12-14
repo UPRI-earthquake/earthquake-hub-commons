@@ -84,7 +84,7 @@ listener_is_up() {
   if ! command -v ss >/dev/null 2>&1; then
     return 0
   fi
-  ss -lnt "sport = :$port" 2>/dev/null | awk 'NR > 1 {print}' | grep -Eq "127\\.0\\.0\\.1:${port}\\b"
+  ss -lnt "sport = :$port" 2>/dev/null | awk 'NR > 1 {print}' | grep -E "127\\.0\\.0\\.1:${port}\\b" >/dev/null
 }
 
 print_cmd() {

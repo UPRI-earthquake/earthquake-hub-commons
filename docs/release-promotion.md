@@ -35,6 +35,10 @@ This is an **operator-controlled workflow**, not a deployment. Frontend and Back
 | Field | Value |
 | --- | --- |
 | Candidate/release identifier | |
+| Commons commit and deployment profile | |
+| Active PostgreSQL, ringserver, Nginx, GeoServe, WSTunnel, and Certbot image digests | |
+| TLS, GeoServe dataset, SeisComP configuration revision, and archive role | |
+| Verified backup and recovery evidence | |
 | Frontend commit SHA and `vX.Y.Z` | |
 | Frontend image digest | |
 | Backend commit SHA and `vX.Y.Z` | |

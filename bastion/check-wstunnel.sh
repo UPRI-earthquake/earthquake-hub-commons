@@ -77,7 +77,7 @@ parse_env_value() {
 
 container_running() {
   local name="$1"
-  docker inspect -f '{{.State.Running}}' "$name" 2>/dev/null | grep -qx true
+  docker inspect -f '{{.State.Running}}' "$name" 2>/dev/null | grep -x true >/dev/null
 }
 
 check_file_contains() {
@@ -207,7 +207,7 @@ check_runtime() {
 
   if container_running "$wstunnel_container"; then
     pass "$wstunnel_container is running."
-    if docker logs --tail 80 "$wstunnel_container" 2>&1 | grep -q "not allowed destination"; then
+    if docker logs --tail 80 "$wstunnel_container" 2>&1 | grep "not allowed destination" >/dev/null; then
       warn "Recent WSTunnel logs still contain 'not allowed destination'."
     else
       pass "Recent WSTunnel logs do not show restriction rejections."
@@ -219,14 +219,14 @@ check_runtime() {
 
 check_host_ports() {
   if command -v ss >/dev/null 2>&1; then
-    if ss -lnt "sport = :7001" 2>/dev/null | awk 'NR > 1 {print}' | grep -q ':7001\b'; then
+    if ss -lnt "sport = :7001" 2>/dev/null | awk 'NR > 1 {print}' | grep ':7001\b' >/dev/null; then
       pass "Host has a listener on port 7001."
     else
       fail_check "Host has no listener on port 7001."
     fi
 
     if [[ -n "$remote_port" ]]; then
-      if ss -lnt "sport = :$remote_port" 2>/dev/null | awk 'NR > 1 {print}' | grep -Eq "127\\.0\\.0\\.1:${remote_port}\\b"; then
+      if ss -lnt "sport = :$remote_port" 2>/dev/null | awk 'NR > 1 {print}' | grep -E "127\\.0\\.0\\.1:${remote_port}\\b" >/dev/null; then
         pass "Bastion listener is up on 127.0.0.1:$remote_port."
       else
         fail_check "No bastion listener on 127.0.0.1:$remote_port."

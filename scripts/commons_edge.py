@@ -1,0 +1,150 @@
+"""Render and verify the standard Commons edge using the resolved Compose model."""
+
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+from urllib.parse import urlsplit
+from urllib.request import urlopen
+
+ROOT = Path(__file__).resolve().parent.parent
+GENERATED = ROOT / "https_data/nginx.generated"
+CANONICAL = ROOT / "https_data/nginx.d/nginx.conf"
+HOST = r"[a-zA-Z0-9](?:[a-zA-Z0-9.-]*[a-zA-Z0-9])?"
+PINNED = r"[^\s@]+@sha256:[a-f0-9]{64}"
+RELEASE_SERVICES = (
+    "ehub-frontend", "ehub-backend", "ehub-postgres", "nginx-proxy",
+    "ringserver", "wstunnel-server", "geoserve-db", "geoserve-ws", "certbot",
+)
+
+
+def edge_settings(stack):
+    edge = stack.services["nginx-proxy"]
+    mounts = {mount["target"]: Path(mount["source"]) for mount in edge["volumes"]}
+    env = edge["environment"]
+    if mounts["/etc/nginx/conf.d"].resolve() != GENERATED:
+        raise ValueError("Set EHUB_NGINX_CONFIG_DIR=./https_data/nginx.generated for managed Nginx.")
+    return env, mounts["/etc/nginx/ssl"]
+
+
+def render_config(env, tunnel_prefix, bootstrap=False):
+    host = env["PUBLIC_SITE_HOST"]
+    cert = env["EHUB_TLS_CERT_NAME"]
+    upstream = env["EHUB_FDSNWS_UPSTREAM"]
+    if not re.fullmatch(HOST, host) or not re.fullmatch(HOST, cert):
+        raise ValueError("PUBLIC_SITE_HOST and EHUB_TLS_CERT_NAME must be host or certificate directory names.")
+    if not re.fullmatch(HOST + r":[0-9]{1,5}", upstream) or not 1 <= int(upstream.rsplit(":", 1)[1]) <= 65535:
+        raise ValueError("EHUB_FDSNWS_UPSTREAM must be a hostname or IPv4 address followed by a valid port.")
+
+    if bootstrap:
+        return f"""server {{
+  listen 80;
+  server_name {host};
+  location /.well-known/acme-challenge/ {{ root /var/www/certbot; }}
+  location / {{ return 404; }}
+}}
+"""
+
+    text = CANONICAL.read_text().replace("earthquake.up.edu.ph", host)
+    text = text.replace(f"/etc/nginx/ssl/live/{host}/", f"/etc/nginx/ssl/live/{cert}/")
+    text = text.replace("host.docker.internal:8080/fdsnws/", f"{upstream}/fdsnws/")
+    prefix = (tunnel_prefix or "").strip("/")
+    if prefix in {"", "api/ws-tunnel/change-me"}:
+        text = re.sub(r"  location \^~ /api/ws-tunnel/<SECRET>/ \{\n.*?^  \}\n", "",
+                      text, count=1, flags=re.MULTILINE | re.DOTALL)
+    elif re.fullmatch(r"api/ws-tunnel/[a-zA-Z0-9_-]+", prefix):
+        text = text.replace("api/ws-tunnel/<SECRET>", prefix)
+    else:
+        raise ValueError("TUNNEL_WSS_PATH_PREFIX must use the api/ws-tunnel/<suffix> format.")
+    if "<SECRET>" in text:
+        raise ValueError("The canonical Nginx tunnel placeholder could not be rendered.")
+    return text
+
+
+def expected_config(stack, bootstrap=False):
+    env, cert_root = edge_settings(stack)
+    if not bootstrap:
+        cert_dir = cert_root / "live" / env["EHUB_TLS_CERT_NAME"]
+        # Validate the name before inspecting the host filesystem.
+        config = render_config(env, stack.backend["environment"].get("TUNNEL_WSS_PATH_PREFIX"))
+        for name in ("fullchain.pem", "privkey.pem"):
+            if not (cert_dir / name).is_file():
+                raise ValueError(f"Missing Nginx TLS file {name}. See the certificate bootstrap runbook.")
+        return config
+    return render_config(env, "", bootstrap=True)
+
+
+def write_edge(stack, bootstrap=False):
+    content = expected_config(stack, bootstrap)
+    GENERATED.mkdir(mode=0o750, exist_ok=True)
+    current = GENERATED / "nginx.conf"
+    if bootstrap and current.is_file() and "listen 443 ssl;" in current.read_text():
+        raise ValueError("The generated directory already has a TLS configuration.")
+    # The rendered tunnel route may contain a private path suffix.
+    with tempfile.NamedTemporaryFile(dir=GENERATED, mode="w", encoding="utf-8", delete=False) as fh:
+        temp = Path(fh.name)
+        try:
+            fh.write(content)
+            fh.flush()
+            os.replace(temp, current)
+        finally:
+            temp.unlink(missing_ok=True)
+    print("Rendered standard Nginx configuration.")
+
+
+def preflight(stack):
+    if stack.deployment_env in {"staging", "production"}:
+        if stack.backend_name != "ehub-backend":
+            raise ValueError("Use standard Commons for a staging or production release preflight.")
+        env, cert_root = edge_settings(stack)
+        site = urlsplit(env["PUBLIC_SITE_ORIGIN"])
+        if site.scheme != "https" or site.hostname != env["PUBLIC_SITE_HOST"].lower() or (
+            site.username or site.password or site.path not in {"", "/"} or site.query or site.fragment
+        ):
+            raise ValueError("PUBLIC_SITE_ORIGIN must be an HTTPS origin for PUBLIC_SITE_HOST.")
+        missing = [name for name in RELEASE_SERVICES
+                   if not re.fullmatch(PINNED, stack.services[name]["image"])]
+        if missing:
+            raise ValueError("Set digest-pinned images for: " + ", ".join(missing))
+        if not (GENERATED / "nginx.conf").is_file() or (
+            (GENERATED / "nginx.conf").read_text() != expected_config(stack)
+        ):
+            raise ValueError("Render the current TLS configuration with setup-commons.sh standard render-edge.")
+        name = env["EHUB_TLS_CERT_NAME"]
+        subprocess.run(("openssl", "x509", "-checkend", "0", "-noout",
+                        "-in", str(cert_root / "live" / name / "fullchain.pem")), check=True)
+    print(f"Deployment preflight passed for {stack.deployment_env}.")
+
+
+def verify(stack, origin):
+    parsed = urlsplit(origin)
+    if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password or (
+        parsed.path not in {"", "/"} or parsed.query or parsed.fragment
+    ):
+        raise ValueError("Provide a trusted HTTPS origin, such as https://ehub.local.")
+    origin = origin.rstrip("/")
+    with urlopen(origin + "/config.js", timeout=10) as response:
+        if response.geturl() != origin + "/config.js":
+            raise ValueError("The runtime config route redirected to another URL.")
+        if "no-store" not in ",".join(response.headers.get_all("Cache-Control", [])):
+            raise ValueError("The edge did not mark /config.js as no-store.")
+        if json.load(response).get("deploymentEnvironment") != stack.deployment_env:
+            raise ValueError("The running frontend deployment identity does not match Compose.")
+    with urlopen(origin + "/api/ready", timeout=10) as response:
+        if response.geturl() != origin + "/api/ready" or json.load(response).get("ready") is not True:
+            raise ValueError("The public API readiness response is not ready.")
+    print("Edge and PostgreSQL readiness passed.")
+    if stack.backend_name == "ehub-backend":
+        script = """
+const url = new URL('/ws/geoserve/places.json', 'http://' + process.env.GEOSERVE_HOST + ':' + process.env.GEOSERVE_PORT);
+url.search = new URLSearchParams({ type: 'geonames', latitude: '14.65', longitude: '121.07', maxradiuskm: '250', limit: '1' });
+fetch(url, { signal: AbortSignal.timeout(10000) }).then(async (response) => {
+  if (!response.ok) throw new Error('HTTP ' + response.status);
+  const data = await response.json();
+  if (!Array.isArray(data.geonames?.features) || !data.geonames.features.length) throw new Error('No geographic result');
+  console.log('GeoServe returned a place for the test coordinates.');
+}).catch(error => { console.error('GeoServe verification failed:', error.message); process.exitCode = 1; });
+"""
+        stack.compose_run("exec", "-T", stack.backend_name, "node", "-e", script)

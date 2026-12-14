@@ -4,13 +4,13 @@
 services:
   nginx-proxy-dep-test:
     container_name: nginx-proxy-dep-test
-    image: "nginx:stable"
+    image: "${EHUB_NGINX_IMAGE:-nginx:stable}"
     depends_on:
       - "earthquake-hub-backend-dep-test"
       - "earthquake-hub-frontend-dep-test"
     networks:
       app-network:
-        ipv4_address: 172.21.0.10
+        ipv4_address: 172.24.0.10
     ports:  # expose nginx ports to host
       - "80:80"
       - "443:443"
@@ -32,36 +32,19 @@ services:
 #      - ./https_data/certbot/conf:/etc/letsencrypt:rw
 #      - ./https_data/certbot/www:/var/www/certbot:rw
 
-  upload-permissions-dep-test:
-    image: alpine:3.20
-    command: sh -c "mkdir -p /uploads && chown -R 1000:1000 /uploads && chmod -R u+rwX,go+rX /uploads"
-    volumes:
-      - type: bind
-        source: ${UPLOAD_HOST_DIR:-./backend-uploads}
-        target: /uploads
-
   earthquake-hub-frontend-dep-test:
     container_name: earthquake-hub-frontend-dep-test
     environment:
-      REACT_APP_PUBLIC_VAPID_KEY: ${REACT_APP_PUBLIC_VAPID_KEY}
-      # If REACT_APP_BACKEND is unset, derive from PUBLIC_SITE_ORIGIN.
-      # Example: PUBLIC_SITE_ORIGIN=https://ehub.local -> https://ehub.local/api
-      REACT_APP_BACKEND: ${REACT_APP_BACKEND:-${PUBLIC_SITE_ORIGIN}/api}
-      REACT_APP_BACKEND_DEV: ${REACT_APP_BACKEND_DEV:-}
-      # If unset, use same site domain through nginx proxy.
-      REACT_APP_FDSNWS: ${REACT_APP_FDSNWS:-https://${PUBLIC_SITE_HOST}/fdsnws}
-      REACT_APP_RS_FDSNWS: ${REACT_APP_RS_FDSNWS}
-      # If unset, use same site domain through nginx proxy.
-      REACT_APP_RINGSERVER_WS: ${REACT_APP_RINGSERVER_WS:-wss://${PUBLIC_SITE_HOST}/ringserver/datalink}
-      REACT_APP_RINGSERVER_WS_DEV: ${REACT_APP_RINGSERVER_WS_DEV:-}
-      REACT_APP_PROD_HOSTS: ${REACT_APP_PROD_HOSTS:-${PUBLIC_SITE_HOST}}
-      REACT_APP_REMOTE_ACTION_REQUIRE_TUNNEL: ${REACT_APP_REMOTE_ACTION_REQUIRE_TUNNEL:-}
+      EHUB_DEPLOYMENT_ENV: ${EHUB_DEPLOYMENT_ENV:?Set EHUB_DEPLOYMENT_ENV to development, staging, or production}
+      REACT_APP_BACKEND: ${REACT_APP_BACKEND:-/api}
+      REACT_APP_FDSNWS: ${REACT_APP_FDSNWS:-/fdsnws}
+      REACT_APP_RS_FDSNWS: ${REACT_APP_RS_FDSNWS:-}
+      REACT_APP_RINGSERVER_WS: ${REACT_APP_RINGSERVER_WS:-/ringserver/datalink}
+      REACT_APP_PUBLIC_VAPID_KEY: ${REACT_APP_PUBLIC_VAPID_KEY:-}
+      REACT_APP_GA_MEASUREMENT_ID: ${REACT_APP_GA_MEASUREMENT_ID:-}
       REACT_APP_DEFAULT_RINGSERVER_USERNAME: ${REACT_APP_DEFAULT_RINGSERVER_USERNAME:-}
-      REACT_APP_SEIS_DEMO: ${REACT_APP_SEIS_DEMO:-}
-      REACT_APP_SEIS_DEMO_URL: ${REACT_APP_SEIS_DEMO_URL:-}
       REACT_APP_VERSION: ${REACT_APP_VERSION:-}
-      REACT_APP_GA_MEASUREMENT_ID_DEV: ${REACT_APP_GA_MEASUREMENT_ID_DEV}
-    image: "ghcr.io/upri-earthquake/earthquake-hub-frontend:latest"
+    image: "${EHUB_FRONTEND_IMAGE:-ghcr.io/upri-earthquake/earthquake-hub-frontend:${EHUB_APP_TAG:-dev}}"
     depends_on:
       - "earthquake-hub-backend-dep-test"
     expose:
@@ -70,26 +53,21 @@ services:
        - "host.docker.internal:host-gateway"
     networks:
       app-network:
-        ipv4_address: 172.21.0.2
+        ipv4_address: 172.24.0.2
 
   earthquake-hub-backend-dep-test:
     container_name: earthquake-hub-backend-dep-test
     environment: # load env vars from docker compose --env-file
       NODE_ENV: production
-      MONGO_CONNX_TYPE: ${MONGO_CONNX_TYPE}
-      MONGO_HOST: ${MONGO_HOST}
-      MONGO_PORT: ${MONGO_PORT}
-      MONGO_NAME: ${MONGO_NAME}
-
-      # webpush notifications VAPID keys
-      PUBLIC_VAPID_KEY: ${PUBLIC_VAPID_KEY}
-      PRIVATE_VAPID_KEY: ${PRIVATE_VAPID_KEY}
-      WEB_PUSH_CONTACT: ${WEB_PUSH_CONTACT}
-      NOTIF_CLEANUP_ENABLED: ${NOTIF_CLEANUP_ENABLED}
-      NOTIF_CLEANUP_INTERVAL_MIN: ${NOTIF_CLEANUP_INTERVAL_MIN}
-      NOTIF_STALE_DAYS: ${NOTIF_STALE_DAYS}
-      NOTIF_FAILURE_THRESHOLD: ${NOTIF_FAILURE_THRESHOLD}
-      NOTIF_INVALID_TTL_DAYS: ${NOTIF_INVALID_TTL_DAYS}
+      EHUB_DEPLOYMENT_ENV: ${EHUB_DEPLOYMENT_ENV:?Set EHUB_DEPLOYMENT_ENV to development, staging, or production}
+      # PostgreSQL (ehub-postgres-dep-test). Setup uses this same connection.
+      PG_HOST: ehub-postgres-dep-test
+      PG_PORT: 5432
+      PG_DATABASE: ${PG_DATABASE}
+      PG_USER: ${PG_USER}
+      PG_PASSWORD: ${PG_PASSWORD}
+      JOB_LOCK_CLEANUP_ENABLED: ${JOB_LOCK_CLEANUP_ENABLED:-true}
+      JOB_LOCK_CLEANUP_INTERVAL_MIN: ${JOB_LOCK_CLEANUP_INTERVAL_MIN:-60}
 
       # Granular reverse-geolocation
       GEOSERVE_HOST: ${GEOSERVE_HOST}
@@ -127,7 +105,6 @@ services:
       W3_CLIENT_DEV_HOST: ${W3_CLIENT_DEV_HOST:-}
       CLIENT_DEV_HOST: ${CLIENT_DEV_HOST:-}
       CLIENT_DEV_PORT: ${CLIENT_DEV_PORT:-}
-      BACKEND_DEV_HOST: ${BACKEND_DEV_HOST:-}
       BACKEND_DEV_PORT: ${BACKEND_DEV_PORT:-}
 
       #ringserver host
@@ -144,7 +121,7 @@ services:
       REFRESH_TOKEN_PRIVATE_KEY_BRGY: ${REFRESH_TOKEN_PRIVATE_KEY_BRGY}
       PASSWORD_RESET_TOKEN_KEY: ${PASSWORD_RESET_TOKEN_KEY}
       PASSWORD_RESET_TOKEN_EXPIRY: ${PASSWORD_RESET_TOKEN_EXPIRY}
-      ACCESS_TOKEN_PRIVATE_KEY: ${ACCESS_TOKEN_PRIVATE_KEY}
+      ACCESS_TOKEN_PRIVATE_KEY: ${ACCESS_TOKEN_PRIVATE_KEY:-}
       JWT_EXPIRY: ${JWT_EXPIRY}
       JWT_DEVICE_EXPIRY: ${JWT_DEVICE_EXPIRY}
       JWT_BRGY_EXPIRY: ${JWT_BRGY_EXPIRY}
@@ -176,10 +153,10 @@ services:
       EMAIL_LOGO_PUBLIC_FILE: ${EMAIL_LOGO_PUBLIC_FILE:-}
       EMAIL_FRONTEND_PUBLIC_DIR: ${EMAIL_FRONTEND_PUBLIC_DIR:-}
       ALERT_EMAIL_ADMIN_TO: ${ALERT_EMAIL_ADMIN_TO}
-      EMAIL_ALERT_ADMIN_TO: ${EMAIL_ALERT_ADMIN_TO}
+      EMAIL_ALERT_ADMIN_TO: ${EMAIL_ALERT_ADMIN_TO:-}
       ALERT_EMAIL_THREAD_KEY: ${ALERT_EMAIL_THREAD_KEY}
       ALERT_EMAIL_THREAD_DOMAIN: ${ALERT_EMAIL_THREAD_DOMAIN}
-      RSHAKE_ALERT_SHARED_SECRET: ${RSHAKE_ALERT_SHARED_SECRET}
+      RSHAKE_ALERT_SHARED_SECRET: ${RSHAKE_ALERT_SHARED_SECRET:-}
       RSHAKE_ALERT_DEVICE_SECRET_BYTES: ${RSHAKE_ALERT_DEVICE_SECRET_BYTES:-}
       # tunnel service (bastion): enrollment + registry
       TUNNEL_REGISTER_SCRIPT: ${TUNNEL_REGISTER_SCRIPT}
@@ -228,28 +205,74 @@ services:
         source: ${UPLOAD_HOST_DIR:-./backend-uploads}
         target: ${UPLOAD_DIR:-/app/public/uploads}
     depends_on:
-      mongodb-dep-test:
-        condition: service_started
-      upload-permissions-dep-test:
-        condition: service_completed_successfully
-    image: "ghcr.io/upri-earthquake/earthquake-hub-backend:latest"
+      ehub-postgres-dep-test:
+        condition: service_healthy
+    image: "${EHUB_BACKEND_IMAGE:-ghcr.io/upri-earthquake/earthquake-hub-backend:${EHUB_APP_TAG:-dev}}"
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - >-
+          fetch('http://127.0.0.1:5000/ready')
+          .then(response => process.exit(response.status === 200 ? 0 : 1))
+          .catch(() => process.exit(1))
+      interval: 10s
+      timeout: 6s
+      retries: 3
+      start_period: 15s
     expose:
       - "5000"
     extra_hosts:
        - "host.docker.internal:host-gateway"
     networks:
       app-network:
-        ipv4_address: 172.21.0.3
+        ipv4_address: 172.24.0.3
+
+  # The backend's database: PostgreSQL with PostGIS. Reachable only on app-network (no host port);
+  # use `docker exec -it ehub-postgres-dep-test psql -U <PG_USER> -d <PG_DATABASE>` for admin access.
+  ehub-postgres-dep-test:
+    container_name: ehub-postgres-dep-test
+    image: "${EHUB_POSTGRES_IMAGE:-postgis/postgis:18-3.6}"
+    environment:
+      # The user and database are created only on the first start of an empty volume.
+      POSTGRES_DB: ${PG_DATABASE:?set PG_DATABASE in .env}
+      POSTGRES_USER: ${PG_USER:?set PG_USER in .env}
+      POSTGRES_PASSWORD: ${PG_PASSWORD:?set PG_PASSWORD in .env}
+    # The image's init script adds PostGIS extras on first start. Removing it leaves the
+    # backend migrations as the only source of extensions, so a rollback can drop them.
+    entrypoint: >
+      sh -c "rm -f /docker-entrypoint-initdb.d/10_postgis.sh && exec docker-entrypoint.sh postgres"
+    volumes:
+      # PostgreSQL 18+ images keep their data under /var/lib/postgresql/<major>/docker
+      - type: volume
+        source: ehub-postgres-data-dep-test
+        target: /var/lib/postgresql
+    expose:
+      - "5432"
+    ports:
+      - "127.0.0.1:5432:5432"
+    healthcheck:
+      # TCP check: the temporary server used during first-start init listens on the socket only
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+    networks:
+      app-network:
+        ipv4_address: 172.24.0.9
 
   ringserver-dep-test:
     container_name: ringserver-dep-test
-    image: "ghcr.io/upri-earthquake/receiver-ringserver:latest"
+    # Image input: set EHUB_RINGSERVER_IMAGE to a recorded image@sha256 reference to pin it (see docs/deployment-runbook.md).
+    image: "${EHUB_RINGSERVER_IMAGE:-ghcr.io/upri-earthquake/receiver-ringserver:latest}"
     expose:
       - "16000"
       - "18000"
     networks:
       app-network:
-        ipv4_address: 172.21.0.4
+        ipv4_address: 172.24.0.4
     ports:
       - "16000:16000" # make host's 16000 connect to RS's 16000
     volumes:
@@ -259,8 +282,11 @@ services:
     user: root
     entrypoint: /app/host-configs/entrypoint.sh
 
+  # Legacy: the backend no longer uses MongoDB. Kept, off by default, only to copy the old data
+  # into PostgreSQL and as a rollback source. Start it with `--profile legacy-mongodb`.
   mongodb-dep-test:
     container_name: mongodb-dep-test
+    profiles: ["legacy-mongodb"]
     image: "mongo:5.0"
     volumes:
       - type: volume
@@ -272,64 +298,59 @@ services:
       - "127.0.0.1:27017:27017" # bind to loopback to avoid exposing mongo externally
     networks:
       app-network:
-        ipv4_address: 172.21.0.5
+        ipv4_address: 172.24.0.5
 
 
-# TODO: Add admin-frontend
-# TODO: Add admin-backend
-
-# Geoserve is used to convert (long, lat) to city-names.
-# The images are available as bare-metal builds in the server
-# Let's not use it for local testing for now as building these
-# images takes a while
-#
+  # Install the venue dataset separately and keep database files outside the checkout.
   geoserve-db:
-    build:
-      context: ../hazdev-geoserve-ws
-      dockerfile: Dockerfile-db
-    image: "usgs/hazdev-geoserve-db:latest"
+    profiles: [geoserve]
+    image: "${EHUB_GEOSERVE_DB_IMAGE:-usgs/hazdev-geoserve-db:latest}"
     environment:
-      - DATALOAD_DIR=/tmp/dataload
-      - DB_ADMIN_USER=postgres
-      - DB_ADMIN_PASSWORD=sysop-admin-postgres
-      - DB_LOAD_TYPE=incremental
-      - DB_NAME=earthquake
-      - DB_USER=web
-      - DB_PASS=sysop-postgres
-      - DB_SCHEMA=geoserve
-      - DB_ADMIN_DSN=pgsql:dbname=earthquake
-      - PGDATA=/var/lib/postgresqsl/data/pgdata
-      - POSTGRES_PASSWORD=sysop-admin-postgres
+      - DATALOAD_DIR=${DATALOAD_DIR}
+      - DB_ADMIN_USER=${DB_ADMIN_USER}
+      - DB_ADMIN_PASSWORD=${DB_ADMIN_PASSWORD}
+      - DB_LOAD_TYPE=${DB_LOAD_TYPE}
+      - DB_NAME=${DB_NAME}
+      - DB_USER=${DB_USER}
+      - DB_PASS=${DB_PASS}
+      - DB_SCHEMA=${DB_SCHEMA}
+      - DB_ADMIN_DSN=${DB_ADMIN_DSN}
+      - PGDATA=${PGDATA}
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD}
     volumes:
-      # volume to store downloaded data files
-      - ../hazdev-geoserve-ws/data/dataload:/tmp/dataload
-      # volume to store database data files
-      - ../hazdev-geoserve-ws/data/pgdata:/var/lib/postgresqsl/data/pgdata
+      - ${EHUB_GEOSERVE_DATA_DIR:-../hazdev-geoserve-ws/data}/dataload:/tmp/dataload
+      - ${EHUB_GEOSERVE_DATA_DIR:-../hazdev-geoserve-ws/data}/pgdata:/var/lib/postgresqsl/data/pgdata
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -h 127.0.0.1 -U "$$DB_ADMIN_USER" -d "$$DB_NAME"']
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
     networks:
       app-network:
-        ipv4_address: 172.21.0.6
+        ipv4_address: 172.24.0.6
 
   geoserve-ws:
-    build:
-      context: ../hazdev-geoserve-ws
-      dockerfile: Dockerfile-ws
-    image: "usgs/hazdev-geoserve-ws:latest"
+    profiles: [geoserve]
+    image: "${EHUB_GEOSERVE_WS_IMAGE:-usgs/hazdev-geoserve-ws:latest}"
     environment:
-      - DB_DSN=pgsql:host=geoserve-db;port=5432;dbname=earthquake
-      - DB_USER=web
-      - DB_PASS=sysop-postgres
-      - DB_SCHEMA=geoserve
-    volumes:
-      # volumes for local dev
-      - ../hazdev-geoserve-ws/src/htdocs:/var/www/apps/hazdev-geoserve-ws/htdocs
-      - ../hazdev-geoserve-ws/src/lib:/var/www/apps/hazdev-geoserve-ws/lib
+      - DB_DSN=${DB_DSN}
+      - DB_USER=${DB_USER}
+      - DB_PASS=${DB_PASS}
+      - DB_SCHEMA=${DB_SCHEMA}
+    depends_on:
+      geoserve-db:
+        condition: service_healthy
     expose:
       - "80"
     networks:
       app-network:
-        ipv4_address: 172.21.0.7
+        ipv4_address: 172.24.0.7
 
 volumes:
+  ehub-postgres-data-dep-test:
+    external: true # create once: docker volume create ehub-postgres-data-dep-test
+    name: ehub-postgres-data-dep-test
   earthquake-hub-mongodb-data-dep-test:
     external: true # same volume used by other containers
     name: earthquake-hub-mongodb-data-dep-test
@@ -340,4 +361,4 @@ networks:
     driver: bridge
     ipam:
       config:
-        - subnet: 172.21.0.0/16
+        - subnet: 172.24.0.0/24
