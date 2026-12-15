@@ -36,6 +36,8 @@ class NewHostTest(unittest.TestCase):
         self.assertEqual(file.stat().st_mode & 0o777, 0o600)
         text = file.read_text()
         env = dict(line.split("=", 1) for line in text.splitlines() if line and line[0] != "#")
+        self.assertEqual(env["W3_CLIENT_PROD_HOST"], "client.test:3000")
+        self.assertEqual(env["EVENT_SOURCE_SERVER"], "sc.test")
         self.assertEqual(env["EHUB_RELEASE"], "staging")
         self.assertEqual(env["EHUB_TLS_MODE"], "provided")
         self.assertEqual(env["POSTGRES_PASSWORD"], "${DB_ADMIN_PASSWORD}")
@@ -46,6 +48,17 @@ class NewHostTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "preserved"):
             install.init_env(self.args)
         self.assertEqual(file.read_text(), text)
+
+    def test_two_argument_staging_init(self):
+        shutil.copytree(deploy.ROOT / "scripts", self.root / "scripts")
+        subprocess.run(["./scripts/setup-commons.sh", "standard", "init-env",
+                        "--environment", "staging", "--host", "staging-earthquake.up.edu.ph"],
+                       cwd=self.root, check=True, capture_output=True)
+        lines = (self.root / ".env").read_text().splitlines()
+        self.assertIn("PUBLIC_SITE_HOST=staging-earthquake.up.edu.ph", lines)
+        self.assertIn("EHUB_RELEASE=staging", lines)
+        self.assertIn("W3_CLIENT_PROD_HOST=rs.local:3000", lines)
+        self.assertIn("EVENT_SOURCE_SERVER=${PUBLIC_SITE_HOST}", lines)
 
     def test_public_opt_in(self):
         self.args.environment = "development"

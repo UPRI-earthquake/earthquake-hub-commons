@@ -15,13 +15,18 @@ prepares the upload directory (it may adjust ownership of the mount root),
 initializes or migrates PostgreSQL and starts services. Confirm host isolation,
 firewall policy and backups first. It never imports MongoDB or resets data.
 
-On an **empty host**, replace the three example names and choose the environment.
+On an **empty host**, choose the environment and public Hub hostname.
 
 ```sh
 ./scripts/setup-commons.sh standard init-env \
-  --environment staging --host hub.example.org \
-  --client-host client.example.org:3000 --event-source seiscomp.example.org
+  --environment staging \
+  --host staging-earthquake.up.edu.ph
 ```
+
+The sender UI CORS setting defaults to `rs.local:3000`. Use `--client-host`
+only if browsers access the sender UI at another HTTP host or port.
+Event metadata uses the Hub hostname by default. If the events come from
+another SeisComP server, supply its hostname with `--event-source`.
 
 This writes a private (0600) `.env` once. It generates independent database and
 signing secrets, derives the HTTPS and API addresses, and selects the managed

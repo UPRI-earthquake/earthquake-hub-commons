@@ -28,12 +28,17 @@ def init_env(args):
         raise ValueError("Existing .env preserved. Edit it directly or restore its backup.")
     if not args.host or not re.fullmatch(edge.HOST, args.host):
         raise ValueError("Provide the site hostname with --host.")
-    if not args.client_host or not re.fullmatch(edge.HOST + r"(:[0-9]{1,5})?", args.client_host):
-        raise ValueError("Provide the RShake client hostname and optional port with --client-host.")
-    if ":" in args.client_host and not 1 <= int(args.client_host.split(":")[1]) <= 65535:
-        raise ValueError("Invalid --client-host port.")
-    if not args.event_source or not re.fullmatch(edge.HOST, args.event_source):
-        raise ValueError("Provide the SeisComP source hostname with --event-source.")
+    overrides = {}
+    if args.client_host is not None:
+        if not re.fullmatch(edge.HOST + r"(:[0-9]{1,5})?", args.client_host):
+            raise ValueError("Provide a hostname and optional port with --client-host.")
+        if ":" in args.client_host and not 1 <= int(args.client_host.split(":")[1]) <= 65535:
+            raise ValueError("Invalid --client-host port.")
+        overrides["W3_CLIENT_PROD_HOST"] = args.client_host
+    if args.event_source is not None:
+        if not re.fullmatch(edge.HOST, args.event_source):
+            raise ValueError("Provide a hostname with --event-source.")
+        overrides["EVENT_SOURCE_SERVER"] = args.event_source
     release = args.release or {"development": "dev", "staging": "staging"}.get(args.environment)
     if not release or not re.fullmatch(r"[\w][\w.-]{0,127}", release, re.ASCII):
         raise ValueError("Supply --release with an application tag. Production requires an explicit selection.")
@@ -42,13 +47,13 @@ def init_env(args):
     values = {key: secrets.token_hex(32) for key in SECRETS}
     values.update(
         EHUB_DEPLOYMENT_ENV=args.environment, EHUB_RELEASE=release,
-        PUBLIC_SITE_HOST=args.host, W3_CLIENT_PROD_HOST=args.client_host,
-        EVENT_SOURCE_SERVER=args.event_source, EHUB_NGINX_CONFIG_DIR="./https_data/nginx.generated",
+        PUBLIC_SITE_HOST=args.host, EHUB_NGINX_CONFIG_DIR="./https_data/nginx.generated",
         EHUB_TLS_MODE="http-01" if args.acme_email else "provided",
         EHUB_ACME_EMAIL=args.acme_email or "", POSTGRES_PASSWORD="${DB_ADMIN_PASSWORD}",
         TUNNEL_WSS_URL="wss://${PUBLIC_SITE_HOST}",
         PGDATA="/var/lib/postgresql/data/pgdata",
     )
+    values.update(overrides)
     lines = []
     for line in (ROOT / ".env.example").read_text().splitlines():
         key = line.lstrip("# ").partition("=")[0]
