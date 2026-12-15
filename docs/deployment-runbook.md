@@ -10,25 +10,42 @@ Findings behind this runbook: [deployment-audit.md](deployment-audit.md). Image 
 
 Start from a clean shell in the standard checkout. Use a local Docker daemon
 and the same checkout, Compose project and deployment user for every run.
-This command publishes the standard ports, pulls missing pinned images,
+This command publishes the standard ports, pulls or builds missing images,
 prepares the upload directory (it may adjust ownership of the mount root),
 initializes or migrates PostgreSQL and starts services. Confirm host isolation,
 firewall policy and backups first. It never imports MongoDB or resets data.
 
-1. Copy `.env.example` to a private `.env`. Set the identity, hostname, HTTPS
-   origin, managed Nginx directory and FDSNWS upstream as in section 5. Fill
-   in the client and event source hosts, PostgreSQL credentials, independent
-   signing keys, GeoServe credentials, mail and enabled tunnel settings in
-   section 3. Install the bastion keys and known hosts for SSH execution.
-2. Copy all nine `EHUB_*_IMAGE` references from the approved release record,
-   including Certbot. The operator verifies approval. The CLI enforces digest
-   pins and checks the legacy backend denylist. The Nginx image must include
-   OpenSSL. Keep existing project, volume and upload paths on a retry.
-3. Set `EHUB_GEOSERVE_DATA_DIR` to this host’s dataset root. Provide the
-   approved dataset under `dataload/` or restore compatible `pgdata/` with
-   its `PG_VERSION`. Check permissions for the deployment and container users.
-4. Choose one certificate workflow below. The operator host must resolve
-   the site and trust its issuer for the final HTTPS checks.
+On an **empty host**, replace the three example names and choose the environment.
+
+```sh
+./scripts/setup-commons.sh standard init-env \
+  --environment staging --host hub.example.org \
+  --client-host client.example.org:3000 --event-source seiscomp.example.org
+```
+
+This writes a private (0600) `.env` once. It generates independent database and
+signing secrets, derives the HTTPS and API addresses, and selects the managed
+Nginx directory. Back up this file securely. For an existing installation,
+restore the original file, credentials, database images and storage paths.
+The helper refuses to overwrite a file. You can still configure
+`.env.example` manually, including supplying secrets from your own process.
+
+- **Images** — the generated `EHUB_RELEASE` defaults to `dev` for development
+  and `staging` for staging. Use `--release dev` for an explicitly selected
+  development build if the staging pair has yet to be promoted. Production
+  requires an explicit approved selection. A missing tag fails visibly.
+  PostgreSQL/PostGIS, WSTunnel and Nginx retain their compatible defaults.
+  Ringserver, GeoServe and Certbot use their existing default tags.
+- **GeoServe** — provide Git and Internet access for a new installation or
+  supply compatible prebuilt images and restored data. Review the default
+  sibling data path in [GeoServe](#geoserve) before deploying.
+- **Site settings** — review mail, uploads and FDSNWS. The example WSTunnel
+  path keeps the public tunnel route disabled. Configure bastion keys and
+  known hosts before enabling the route. The deployment host must resolve
+  the site and trust its issuer for the final HTTPS checks.
+- **TLS** — use the default provided mode or add `--acme-email ops@example.org`
+  to **init-env** only when public issuance is authorized. That selects
+  HTTP-01 in `.env`. The subsequent deploy can request a live certificate.
 
 | Workflow | Operator input |
 | --- | --- |
@@ -69,7 +86,10 @@ Have the host scheduler run the following from this checkout under the same
 deployment account and alert on nonzero exit. Public mode renews only the
 configured Certbot lineage. In provided mode, install the replacement pair
 through the private issuer first. Each successful invocation checks the pair,
-tests Nginx and reloads it, including when Certbot reports no change.
+tests Nginx and reloads it, including when Certbot reports no change. Renewal isolates
+the proxy and Certbot definitions before Compose expands database or application
+settings. It still needs a syntactically valid `.env`, the original project
+name, managed edge paths and matching hostname.
 
 ```sh
 ./scripts/setup-commons.sh standard renew
@@ -100,10 +120,10 @@ On the Docker host, before the first `docker compose up`:
 2. Ports 80 and 443 (Nginx) and 16000 (ringserver) are free and open as required. Port 7001 (WSTunnel, host network) must be reachable from the Docker bridge. See the firewall note in the [README](../README.md#wstunnel-troubleshooting-map).
 3. The subnet for the stack is available on the host. Standard Compose uses `172.21.0.0/16`, and dep-test uses `172.24.0.0/24`.
 4. Select the stack’s own PostgreSQL volume. The setup script creates it on first install and reuses it on later runs. Section 10 covers the legacy MongoDB source.
-5. Provide the GeoServe images and dataset described above. The default data root is `../hazdev-geoserve-ws/data`.
+5. Check Git access, disk space and GeoServe network prerequisites below. The default data root is `../hazdev-geoserve-ws/data`.
 6. SeisComP's FDSN web service listens on the host at port 8080. Nginx proxies `/fdsnws/` to `host.docker.internal:8080`.
 7. Unless using explicit HTTP-01 bootstrap, a TLS certificate exists for the site name in the Nginx config, under `https_data/certbot/conf/live/<domain>/`. Nginx doesn't start without it.
-8. The bastion host setup is done: `sudo ./bastion/setup-host.sh` (see the [README](../README.md#reverse-ssh-bastion-registry)).
+8. For tunnel enrollment complete the bastion host setup with `sudo ./bastion/setup-host.sh` (see the [README](../README.md#reverse-ssh-bastion-registry)).
 9. `.env` is filled in from `.env.example` (section 3), including the image selection and preflight in section 4.
 
 ## 3. Environment variables
@@ -113,7 +133,7 @@ On the Docker host, before the first `docker compose up`:
 | Group | Variables | Notes |
 | --- | --- | --- |
 | Deployment identity | `EHUB_DEPLOYMENT_ENV` | Required. Use `development` for local runs, `staging` on staging, and `production` on production. |
-| Image inputs | `EHUB_APP_TAG`, `EHUB_BACKEND_IMAGE`, `EHUB_FRONTEND_IMAGE`, `EHUB_RINGSERVER_IMAGE` | See section 4. |
+| Image inputs | `EHUB_RELEASE`, `EHUB_APP_TAG`, `EHUB_BACKEND_IMAGE`, `EHUB_FRONTEND_IMAGE`, `EHUB_RINGSERVER_IMAGE` | See section 4. |
 | Backend database | `PG_DATABASE`, `PG_USER`, `PG_PASSWORD` (**secret**); optional `JOB_LOCK_CLEANUP_ENABLED`, `JOB_LOCK_CLEANUP_INTERVAL_MIN` | `ehub-postgres` creates the database and user from these on the first start of an empty volume only (section 10). The Compose files set `PG_HOST` and `PG_PORT` themselves. |
 | Reverse geolocation | `GEOSERVE_HOST`, `GEOSERVE_PORT`, `TZ` | |
 | Event enrichment | `FDSNWS_DATASELECT_URL`, `FDSNWS_NETWORK`, `FDSNWS_LOCATION`, `FDSNWS_CHANNEL`, `FDSNWS_WINDOW_SECONDS`, `ONLINE_STATION_REFINEMENT_DELAY_MS`, `RECORDING_AVAILABILITY_GRACE_PERIOD_MS`, `RECORDING_AVAILABILITY_RETRY_DELAY_MS`, `RECORDING_AVAILABILITY_MAX_ATTEMPTS`, `EVENT_SOURCE_CATALOG`, `EVENT_SOURCE_SERVER`, `EVENT_SOURCE_SEISCOMP_VERSION`, `ENRICHMENT_CRON`, `ENRICHMENT_MIN_AGE_HOURS`, `MAX_ENRICHMENT_ATTEMPTS`, `ENRICHMENT_BATCH_SIZE`, `ENRICHMENT_RUN_ON_STARTUP`, `ENRICHMENT_STARTUP_DELAY_MS`, `ENRICHMENT_LOCK_TTL_MS`, `USGS_REQUEST_TIMEOUT_MS`, `PUPPETEER_EXECUTABLE_PATH` | |
@@ -129,7 +149,7 @@ On the Docker host, before the first `docker compose up`:
 | Tunnel script SSH | `TUNNEL_SCRIPT_EXEC_MODE`, `TUNNEL_SCRIPT_SSH_HOST`, `TUNNEL_SCRIPT_SSH_PORT`, `TUNNEL_SCRIPT_SSH_USER`, `TUNNEL_SCRIPT_SSH_KEY_PATH`, `TUNNEL_SCRIPT_SSH_KNOWN_HOSTS_PATH`, `TUNNEL_SCRIPT_SSH_STRICT_HOST_KEY`, `TUNNEL_SCRIPT_SSH_REMOTE_PREFIX` | Key files live in git-ignored `bastion/ssh/`. |
 | Remote actions | `TUNNEL_REMOTE_ACTION_EXEC_MODE`, `TUNNEL_REMOTE_ACTION_TARGET_SSH_HOST`, `TUNNEL_REMOTE_ACTION_RELAY_SSH_REMOTE_PREFIX`, `TUNNEL_REMOTE_ACTION_SSH_HOST`, `TUNNEL_REMOTE_ACTION_SSH_USER`, `TUNNEL_REMOTE_ACTION_SSH_KEY_PATH`, `TUNNEL_REMOTE_ACTION_SSH_KNOWN_HOSTS_PATH`, `TUNNEL_REMOTE_ACTION_SSH_STRICT_HOST_KEY`, `TUNNEL_REMOTE_ACTION_TIMEOUT_MS`, `TUNNEL_REMOTE_ACTIONS_OPERATOR_PUBLIC_KEY`, `TUNNEL_OPERATOR_SSH_PUBLIC_KEY` | |
 | Frontend runtime | `REACT_APP_*` browser overrides listed in `.env.example` | The frontend writes its public runtime settings at startup. The defaults are same-origin `/api`, `/fdsnws`, and `/ringserver/datalink`. Keep signing keys and credentials server-side. |
-| Geoserve database (production file only) | `DATALOAD_DIR`, `DB_ADMIN_USER`, `DB_ADMIN_PASSWORD` (**secret**), `DB_LOAD_TYPE`, `DB_NAME`, `DB_USER`, `DB_PASS` (**secret**), `DB_SCHEMA`, `DB_ADMIN_DSN`, `PGDATA`, `POSTGRES_PASSWORD` (**secret**) | Geoserve's own database, separate from the backend's (`PG_*`). `PGDATA` and the volume path both spell `postgresqsl`; keep them matching. |
+| Geoserve database (production file only) | `DATALOAD_DIR`, `DB_ADMIN_USER`, `DB_ADMIN_PASSWORD` (**secret**), `DB_LOAD_TYPE`, `DB_NAME`, `DB_USER`, `DB_PASS` (**secret**), `DB_SCHEMA`, `DB_ADMIN_DSN`, `PGDATA`, `POSTGRES_PASSWORD` (**secret**) | Geoserve's own database, separate from the backend's (`PG_*`). The bind target follows `PGDATA`. Keep existing paths stable. |
 | Geoserve web service (production file only) | `DB_DSN`, `DB_USER`, `DB_PASS`, `DB_SCHEMA` | |
 | Compose itself | `COMPOSE_PROJECT_NAME` | Optional; see section 5. |
 
@@ -137,7 +157,18 @@ Variables exported in your shell override `.env`. Run Compose from a clean shell
 
 ## 4. Image inputs
 
-Set `EHUB_DEPLOYMENT_ENV=staging` and `EHUB_APP_TAG=staging` in the staging host's `.env` after promoting both application images. A nonempty `EHUB_BACKEND_IMAGE` or `EHUB_FRONTEND_IMAGE` takes precedence for that component. Use the staging tag to resolve the candidate digests, then put the exact image references in the host configuration. Shell exports take precedence over env-file assignments.
+For each application the full image override takes precedence, followed by
+the existing `EHUB_APP_TAG` and then `EHUB_RELEASE`. Both tags select the
+frontend and backend together. A release tag does not retag other repositories.
+Shell exports override file settings. Standard deployment checks the selected
+backend's local registry digest against the legacy MongoDB list. A locally
+built backend without a registry digest needs a published image first.
+
+The setup command pulls missing tags and reuses cached images. It leaves
+running containers intact on a rerun. To adopt a newer build follow the
+upgrade procedure. Record the resolved digests for repeatability, since
+moving tags can change between installations. Release and promotion checks
+remain separate from first installation.
 
 | Component | Standard Compose without an override or shared tag | Dep-test without an override or shared tag |
 | --- | --- | --- |
@@ -198,7 +229,10 @@ For a network-restricted staging site, place the certificate and key under
 `https_data/certbot/conf/live/<site>/` using the team's approved certificate
 issuance and distribution process. Confirm DilNet/VPN access controls before
 publishing the bindings. When public HTTP-01 challenges are explicitly
-supported, the initial edge can serve only ACME challenges on port 80:
+supported, the initial edge can serve only ACME challenges on port 80.
+These individual troubleshooting commands assume the selected PostgreSQL
+volume already exists. For a fresh host use `standard deploy`, which prepares
+it before the first Nginx run.
 
 ```sh
 ./scripts/setup-commons.sh standard bootstrap-edge
@@ -206,9 +240,9 @@ docker compose up -d --no-deps nginx-proxy
 docker compose run --rm certbot certonly --webroot -w /var/www/certbot -d <site>
 ```
 
-After certificate issuance, select the pinned images for all standard
-services in `.env`. The setup preflight rejects unnamed digests and a stale
-TLS render on staging or production. On an initialized host, start the app
+Select the application images in `.env` before running Compose. The setup
+preflight rejects malformed digest references and stale TLS renders on staging
+or production. On an initialized host, start the app
 and validate the new Nginx config before restarting or reloading the edge.
 
 ```sh
@@ -234,13 +268,61 @@ DataLink, FDSNWS, and host services during acceptance.
 
 ### GeoServe
 
-Standard Commons uses the packaged GeoServe web and database images, with
-data under `EHUB_GEOSERVE_DATA_DIR` (`dataload` and `pgdata`). Populate or
-restore those directories using the release's approved GeoServe dataset and
-compatible database build before starting the services. Moving an existing
-deployment requires recording and reusing its current data paths and pins.
-Dep-test includes GeoServe through `--profile geoserve` when needed. The
-standard `verify` command tests the actual lookup from the backend network.
+Commons previously built images from a sibling source checkout. The
+[GitHub project](https://github.com/usgs/hazdev-geoserve-ws) is archived.
+For missing default images, `standard deploy` fetches a fixed revision of
+[USGS GeoServe](https://code.usgs.gov/ghsc/hazdev/hazdev-geoserve-ws/-/tree/029df631c89c525609f775aa4746ddb245865d7c)
+into a temporary checkout. The database and JSON API use the two targets in
+`scripts/Dockerfile.geoserve`. Public base images avoid the upstream private
+documentation build dependencies. The local web image serves the API only.
+
+The current Commons build uses PostGIS on PostgreSQL 17. **Keep the
+matching database image with any existing pgdata**, including older
+PostgreSQL 13 installations. If the default DB image is missing and pgdata
+is populated, deployment stops. Restore the matching image or set
+`EHUB_GEOSERVE_DB_IMAGE` and `EHUB_GEOSERVE_WS_IMAGE` to compatible registry
+references. Changing the server major version requires a planned migration.
+
+`EHUB_GEOSERVE_DATA_DIR` defaults to `../hazdev-geoserve-ws/data`. A clean
+install creates `dataload/` and `pgdata/`. No manual sibling checkout is
+needed. The upstream PHP installer downloads datasets from
+[USGS ScienceBase](https://www.sciencebase.gov/catalog/item/5a6f547de4b06e28e9caca43)
+into temporary storage on first initialization. Allow outbound HTTPS and
+enough temporary and persistent disk space. The load can take many minutes.
+The service waits for PostgreSQL TCP readiness and the final check queries
+an actual place near the test coordinates. A populated database skips
+first-start initialization. Keep the original `PGDATA` setting and credentials.
+The bind target follows that setting to support the legacy `postgresqsl`
+spelling and the current `postgresql` path.
+
+Use `docker compose ps -a` and `docker compose exec geoserve-db pg_isready -h 127.0.0.1`
+to check progress. Older images can print credentials during initialization.
+Keep logs private. If an import was interrupted, preserve pgdata, check
+ScienceBase access and inspect the existing tables before restoring a
+compatible backup or completing the incremental import. Never use a full
+load as an automated retry. For source build failures, check that Git can
+fetch the revision in `scripts/commons_install.py` and Docker can pull the
+base images and reach Debian package repositories. Prebuilt overrides
+skip the source build. Dep-test retains the optional `geoserve` profile.
+
+### Integration checks after startup
+
+Run `./scripts/setup-commons.sh standard check-integrations` to repeat the
+advisory checks printed after deploy. Run on the Docker host. A failed probe
+is marked unconfirmed and leaves services untouched. An observed listener or
+process alone cannot establish end-to-end delivery.
+
+| Check | What to complete or investigate |
+| --- | --- |
+| DataLink | Check the ringserver stream list. Compare the latest timestamp for an enrolled station with the sender and confirm authenticated writes in its connection logs. An existing stream may be historical. |
+| AuthServer | Check for a configured AuthServer URL and a nonempty ringserver token file. Verify the backend URL and current credentials with a known station. Never paste tokens into logs. |
+| SeedLink | The probe sends HELLO on ringserver's published port. Confirm fresh waveforms on a subscribed SeisComP station. |
+| SeisComP picks and events | Check both messaging proxy systemd units on the host. See [proxy setup](../seiscomp-scripts/README.md). Match recent pick and event IDs against the hub and investigate rejected posts locally. |
+| FDSNWS | Check the HTTPS event service version. Verify the host service, configured upstream and a known event query. |
+| WSTunnel | A host TCP listener is one prerequisite. Follow the [bastion guide](../bastion/README.md), configure the managed route and restrictions, then verify an authorized enrolled device can connect. |
+
+The checks do not submit data, enroll devices, authenticate with station
+credentials or change host services.
 
 ## 6. Validation commands
 
@@ -300,7 +382,7 @@ A 503 from `/api/ready` identifies a database, migration, or schema problem. Ins
 | 502 on `/api/` | Backend crashed or is still starting. | `docker logs ehub-backend`. A common cause is `UPLOAD_DIR must be configured when NODE_ENV=production`. |
 | `external volume "ehub-postgres-data" not found` | New host. | `docker volume create ehub-postgres-data`. Only do this on a host that has no data yet. |
 | `required variable PG_PASSWORD is missing a value` | `.env` lacks a `PG_*` value. | Fill in `PG_DATABASE`, `PG_USER` and `PG_PASSWORD` (section 3). |
-| Standard Compose reports that a backend service has neither an image nor a build context | Both backend selectors are empty. | Set `EHUB_APP_TAG` or `EHUB_BACKEND_IMAGE` and repeat the preflight in section 4. |
+| Standard Compose reports that a backend service has neither an image nor a build context | No backend selection is configured. | Set `EHUB_RELEASE`, `EHUB_APP_TAG` or `EHUB_BACKEND_IMAGE` and repeat the preflight in section 4. |
 | Schema setup fails with `Missing script: "db:pg:migrate"` | The selected backend image predates PostgreSQL. | Select a PostgreSQL backend image and rerun schema setup. |
 | `up --wait` fails and `/ready` reports pending migrations | Schema setup has not run for this image. | Stop the backend, run `migrate-schema` for the chosen stack, then start it again. |
 | `password authentication failed for user …` | `PG_USER` or `PG_PASSWORD` changed after the volume was first created; they only apply to an empty volume. | Restore the original values in `.env`, or change the password inside PostgreSQL (`ALTER USER`) to match. |
@@ -309,7 +391,7 @@ A 503 from `/api/ready` identifies a database, migration, or schema problem. Ins
 | `The container name "/ehub-backend" is already in use` | A second project, or a changed project name, on the same host. | Use the original checkout directory and project name. |
 | Ringserver: `permission denied` or `/bin/bash^M: bad interpreter` | `entrypoint.sh` lost its executable bit, or was checked out with CRLF. | CI checks both. On the host: `git config core.autocrlf false`, then `git checkout -- ringserver-configs/entrypoint.sh` and `chmod +x` it. |
 | Compose warns `The "X" variable is not set` | `.env` is missing a variable. | Compare with `.env.example`. |
-| Geoserve build fails: `unable to prepare context` | `../hazdev-geoserve-ws` is missing. | Clone it next to this repository. |
+| GeoServe build fails | Source or base image unavailable. | Check upstream access or select compatible prebuilt images. |
 | Tunnel `Permission denied (publickey)`, or sender 404/504/429 errors | Bastion SSH or WSTunnel setup. | Follow the [README checklist](../README.md#new-server-tunnel-setup-checklist) and [troubleshooting map](../README.md#wstunnel-troubleshooting-map). |
 
 ## 9. Restoring a known-good configuration and pinned images

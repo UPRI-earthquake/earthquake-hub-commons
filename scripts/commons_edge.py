@@ -138,10 +138,11 @@ def validate_release(stack):
         site.username or site.password or site.path not in {"", "/"} or site.query or site.fragment
     ):
         raise ValueError("PUBLIC_SITE_ORIGIN must be an HTTPS origin for PUBLIC_SITE_HOST.")
-    missing = [name for name in RELEASE_SERVICES
-               if not re.fullmatch(PINNED, stack.services[name]["image"])]
-    if missing:
-        raise ValueError("Set digest-pinned images for: " + ", ".join(missing))
+    invalid = [name for name in RELEASE_SERVICES
+               if "@" in stack.services[name]["image"] and not re.fullmatch(
+                   PINNED, stack.services[name]["image"])]
+    if invalid:
+        raise ValueError("Invalid image digest for: " + ", ".join(invalid))
 
 
 def preflight(stack, pair_validated=False):

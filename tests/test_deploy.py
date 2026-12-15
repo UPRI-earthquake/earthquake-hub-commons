@@ -48,7 +48,7 @@ class DeploymentTest(unittest.TestCase):
     def test_reports_multiple_inputs_without_values(self, run, which):
         env = dict.fromkeys(deploy.REQUIRED.split(), "")
         env.update(EHUB_TLS_MODE="provided", EHUB_GEOSERVE_DATA_DIR="geo",
-                   EHUB_BACKEND_IMAGE="private-invalid-value", PG_PASSWORD="secret-value")
+                   EHUB_BACKEND_IMAGE="private-invalid-value@invalid", PG_PASSWORD="secret-value")
         model = {"services": {"inputs": {"environment": env}}}
         run.side_effect = [Mock(returncode=1), Mock(returncode=0, stdout=json.dumps(model))]
         (self.current.parent / ".env").touch()
@@ -57,7 +57,7 @@ class DeploymentTest(unittest.TestCase):
         message = str(error.exception)
         for label in ("Docker daemon", "PG_USER", "DB_PASS", "EHUB_BACKEND_IMAGE"):
             self.assertIn(label, message)
-        for value in ("private-invalid-value", "secret-value"):
+        for value in ("private-invalid-value@invalid", "secret-value"):
             self.assertNotIn(value, message)
 
     def test_bootstrap_never_replaces_another_config(self):

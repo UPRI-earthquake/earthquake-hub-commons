@@ -13,6 +13,8 @@ import time
 from urllib.error import URLError
 
 import commons_edge as edge
+import commons_install
+import commons_checks
 
 ROOT = edge.ROOT
 CURRENT = edge.GENERATED / "nginx.conf"
@@ -40,7 +42,7 @@ def fail(errors):
 def inputs(action):
     errors = []
     if not (ROOT / ".env").is_file():
-        errors.append("Create .env from .env.example")
+        errors.append("Create .env using standard init-env or .env.example")
     if not shutil.which("docker"):
         errors.append("Install Docker with Compose v2")
     fail(errors)
@@ -48,11 +50,14 @@ def inputs(action):
         errors.append("Check Docker daemon access")
     # Ask Compose to interpolate .env without stopping at the first required
     # variable in the real model. Never echo diagnostics containing input lines.
-    keys = REQUIRED.split() + ["EHUB_" + name + "_IMAGE" for name in IMAGES.split()]
-    keys.extend(["EHUB_ACME_EMAIL", "EHUB_GEOSERVE_DATA_DIR", "EHUB_TLS_MODE"])
-    for prefix in ("TUNNEL_SCRIPT", "TUNNEL_REMOTE_ACTION"):
-        keys.extend(prefix + suffix for suffix in (
-            "_EXEC_MODE", "_SSH_KEY_PATH", "_SSH_KNOWN_HOSTS_PATH"))
+    required = REQUIRED.split() if action == "deploy" else ["PUBLIC_SITE_HOST", "EHUB_NGINX_CONFIG_DIR"]
+    keys = required + ["EHUB_TLS_MODE"]
+    if action == "deploy":
+        keys.extend("EHUB_" + name + "_IMAGE" for name in IMAGES.split())
+        keys.extend(["EHUB_RELEASE", "EHUB_APP_TAG", "TUNNEL_WSS_PATH_PREFIX", "EHUB_ACME_EMAIL"])
+        for prefix in ("TUNNEL_SCRIPT", "TUNNEL_REMOTE_ACTION"):
+            keys.extend(prefix + suffix for suffix in (
+                "_EXEC_MODE", "_SSH_KEY_PATH", "_SSH_KNOWN_HOSTS_PATH"))
     # Limit output to the selected keys. JSON preserves quoting and multiline values.
     fields = {key: "${" + key + ":-}" for key in keys}
     model = {"services": {"inputs": {"image": "scratch", "environment": fields}}}
@@ -63,16 +68,22 @@ def inputs(action):
     if result.returncode:
         fail(errors + ["Check Docker Compose v2 and .env syntax"])
     env = json.loads(result.stdout)["services"]["inputs"]["environment"]
-    for key in REQUIRED.split():
+    for key in required:
         value = env.get(key, "").strip()
         if not value or re.search(r"<[^>]+>", value) or value.lower() in ("change-me", "changeme"):
             errors.append(key)
-    if env["DB_ADMIN_USER"] == "postgres" and env["DB_ADMIN_PASSWORD"] != env["POSTGRES_PASSWORD"]:
-        errors.append("Match DB_ADMIN_PASSWORD and POSTGRES_PASSWORD for the GeoServe postgres user")
-    for service in IMAGES.split():
-        key = f"EHUB_{service}_IMAGE"
-        if not re.fullmatch(edge.PINNED, env.get(key, "")):
-            errors.append(key + " (approved repository@sha256 digest)")
+    if action == "deploy":
+        if env["DB_ADMIN_USER"] == "postgres" and env["DB_ADMIN_PASSWORD"] != env["POSTGRES_PASSWORD"]:
+            errors.append("Match DB_ADMIN_PASSWORD and POSTGRES_PASSWORD for the GeoServe postgres user")
+        if not any(env.get(key) for key in ("EHUB_BACKEND_IMAGE", "EHUB_APP_TAG", "EHUB_RELEASE")):
+            errors.append("Select EHUB_RELEASE (dev or staging), EHUB_APP_TAG or EHUB_BACKEND_IMAGE")
+        if env["DB_LOAD_TYPE"] != "incremental":
+            errors.append("Use DB_LOAD_TYPE=incremental to preserve GeoServe data")
+        for service in IMAGES.split():
+            key = f"EHUB_{service}_IMAGE"
+            value = env.get(key, "")
+            if "@" in value and not re.fullmatch(edge.PINNED, value):
+                errors.append(key + " (invalid image digest)")
     mode = env["EHUB_TLS_MODE"] or "provided"
     if mode not in ("provided", "http-01"):
         errors.append("EHUB_TLS_MODE must be provided or http-01")
@@ -91,6 +102,8 @@ def inputs(action):
         if not (ROOT / "wstunnel-restrictions.yaml").is_file():
             errors.append("wstunnel-restrictions.yaml")
         for prefix in ("TUNNEL_SCRIPT", "TUNNEL_REMOTE_ACTION"):
+            if env.get("TUNNEL_WSS_PATH_PREFIX") in ("", "api/ws-tunnel/change-me"):
+                break
             if env.get(prefix + "_EXEC_MODE") != "ssh":
                 continue
             for suffix in ("_SSH_KEY_PATH", "_SSH_KNOWN_HOSTS_PATH"):
@@ -102,16 +115,6 @@ def inputs(action):
                         errors.append(key)
                 except ValueError:
                     errors.append(key)
-        geo = ROOT / (env["EHUB_GEOSERVE_DATA_DIR"] or "../hazdev-geoserve-ws/data")
-        try:
-            if not (geo / "pgdata/PG_VERSION").is_file() and not any(
-                item.is_file() for item in (geo / "dataload").rglob("*")
-            ):
-                errors.append("EHUB_GEOSERVE_DATA_DIR needs a dataset or initialized pgdata")
-        except PermissionError:
-            # PostgreSQL commonly owns a mode-0700 pgdata. Check as its
-            # service user after validating the resolved image and mounts.
-            pass
     fail(errors)
     return env
 
@@ -165,12 +168,14 @@ def check_directories(stack):
     errors = []
     geo = stack.services["geoserve-db"]
     paths = {m["target"]: Path(m["source"]) for m in geo["volumes"]}
-    if geo["environment"]["PGDATA"] not in paths or geo["environment"]["DATALOAD_DIR"] not in paths:
+    if geo["environment"]["PGDATA"] not in (
+        "/var/lib/postgresqsl/data/pgdata", "/var/lib/postgresql/data/pgdata"
+    ) or geo["environment"]["DATALOAD_DIR"] != "/tmp/dataload":
         raise ValueError("Match PGDATA and DATALOAD_DIR to the GeoServe bind mounts.")
     pgdata = paths[geo["environment"]["PGDATA"]]
     if pgdata.resolve() == paths[geo["environment"]["DATALOAD_DIR"]].resolve():
         raise ValueError("Use separate GeoServe data directories.")
-    for path in (edge.GENERATED, WWW, CERTS, ROOT / "ringserver-configs", pgdata):
+    for path in (edge.GENERATED, WWW, CERTS, ROOT / "ringserver-configs", paths["/tmp/dataload"], pgdata):
         try:
             path.mkdir(parents=True, exist_ok=True)
             with tempfile.TemporaryFile(dir=path):
@@ -232,7 +237,8 @@ def certificates(stack, settings, running, renew):
     certbot = ("run", "--rm", "--no-deps", "certbot")
     if renew:
         if "nginx-proxy" not in running or not CURRENT.is_file() or (
-            CURRENT.read_text() != edge.expected_config(stack, pair_validated=True)
+            f"ssl_certificate /etc/nginx/ssl/live/{name}/fullchain.pem;" not in CURRENT.read_text()
+            or f"server_name {host};" not in CURRENT.read_text()
         ):
             raise ValueError("Renewal requires the running managed HTTPS edge and current render.")
         if public:
@@ -258,25 +264,30 @@ def certificates(stack, settings, running, renew):
         raise ValueError("Check TLS fullchain.pem, hostname, validity dates and matching privkey.pem.")
 
 
-def execute(stack, settings, action, ensure_image):
+def execute(stack, settings, action, ensure_image, inspect):
     renew = action == "renew"
-    edge.validate_release(stack)
     env, _ = edge.edge_settings(stack)
-    edge.render_config(env, stack.backend["environment"].get("TUNNEL_WSS_PATH_PREFIX"))
-    if subprocess.run(["bash", ".github/scripts/check-backend-image.sh"], cwd=ROOT,
-                      env=dict(os.environ, EHUB_BACKEND_IMAGE=stack.image), **QUIET).returncode:
-        raise ValueError("The selected backend failed the PostgreSQL image check.")
     running = check_services(stack, renew)
     if renew:
+        if not all(re.fullmatch(edge.HOST, env[key]) for key in ("PUBLIC_SITE_HOST", "EHUB_TLS_CERT_NAME")):
+            raise ValueError("Check PUBLIC_SITE_HOST and EHUB_TLS_CERT_NAME.")
         certificates(stack, settings, running, True)
         activate(stack, running)
         return
+    edge.validate_release(stack)
+    edge.render_config(env, stack.backend["environment"].get("TUNNEL_WSS_PATH_PREFIX"))
     check_directories(stack)
+    commons_install.geoserve_images(stack, inspect)
     for name in edge.RELEASE_SERVICES:
         if name == "certbot" and settings.get("EHUB_TLS_MODE") != "http-01":
             continue
         print(f"Checking {name} image.", flush=True)
-        ensure_image(stack.services[name]["image"])
+        try:
+            ensure_image(stack.services[name]["image"])
+        except subprocess.CalledProcessError:
+            raise ValueError(f"Cannot pull {name}. Check the selected tag and registry access.")
+        if name == stack.backend_name:
+            commons_install.check_backend(stack.image, inspect)
     live = stack.backend_name in running
     if live:
         stack.require_database(stack.pg_name)
@@ -301,8 +312,8 @@ db.migrate.list().then(([, pending]) => {
     if not live:
         print("Initializing PostgreSQL and applying migrations.", flush=True)
         stack.setup("init", uploads_ready=True)
-    print("Starting Commons services.", flush=True)
-    stack.compose_run("up", "-d", "--no-recreate", "--wait", "--wait-timeout", "240",
+    print("Starting Commons services. Initial GeoServe data load can take up to an hour.", flush=True)
+    stack.compose_run("up", "-d", "--no-recreate", "--wait", "--wait-timeout", "3600",
                       "ringserver", "geoserve-ws", "wstunnel-server", "ehub-frontend")
     previous = CURRENT.read_text() if CURRENT.exists() else None
     edge.write_edge(stack, pair_validated=True)
@@ -320,8 +331,32 @@ db.migrate.list().then(([, pending]) => {
         try:
             edge.verify(stack, env["PUBLIC_SITE_ORIGIN"])
             print("Standard deployment verified.")
+            commons_checks.report(stack)
             return
         except (URLError, OSError, ValueError, subprocess.CalledProcessError):
             if attempt == 11:
                 raise
             time.sleep(2)
+
+
+def diagnostic(command):
+    # Never echo arguments, which may contain environment values or paths.
+    if "nginx" in command:
+        return ("Nginx reload failed. Test with docker compose exec nginx-proxy nginx -t."
+                if "reload" in command else
+                "Nginx validation failed. Check TLS files and upstream names with nginx -t.")
+    if "certbot" in command:
+        return "Certbot failed. Check DNS, port 80, webroot access and CA limits before retrying."
+    if "db:pg:migrate" in command:
+        return "Migration failed. Preserve the volume and inspect migration history before retrying."
+    if "exec" in command and "node" in command:
+        return "GeoServe lookup failed. Check geoserve-db load status and service connectivity."
+    if "up" in command and "ehub-postgres" in command:
+        return "PostgreSQL startup failed. Inspect docker compose ps -a ehub-postgres and the volume."
+    if "up" in command and "nginx-proxy" in command:
+        return "Nginx startup failed. Check published ports and docker compose ps -a nginx-proxy."
+    if "up" in command:
+        return "Service startup failed. Check docker compose ps -a and GeoServe data load progress."
+    if "config" in command:
+        return "Compose configuration failed. Check .env and run docker compose config --quiet."
+    return "Check Docker access and the last reported step in docs/deployment-runbook.md."

@@ -141,6 +141,9 @@ if docker compose -f "$PROD_FILE" --env-file "$ENV_EXAMPLE" config --quiet 2>"$w
 elif ! grep -q 'ehub-backend' "$work/required.err"; then
   fail "Unexpected error rendering standard Compose without a backend selection"
 fi
+check_selection "$PROD_FILE" "$backend_repo:staging" "$frontend_repo:staging" EHUB_RELEASE=staging
+check_selection "$PROD_FILE" "$backend_repo:dev" "$frontend_repo:dev" EHUB_RELEASE=staging EHUB_APP_TAG=dev
+check_selection "$PROD_FILE" "$backend_repo:v1" "$frontend_repo:dev" EHUB_RELEASE=dev "EHUB_BACKEND_IMAGE=$backend_repo:v1"
 check_selection "$TEST_FILE" "$backend_repo:dev" "$frontend_repo:dev"
 check_selection "$PROD_FILE" "$backend_repo:v1" "$frontend_repo:latest" "EHUB_BACKEND_IMAGE=$backend_repo:v1"
 for file in "${COMPOSE_FILES[@]}"; do
