@@ -6,6 +6,75 @@ How the Commons Compose and Nginx configuration is set up, validated, checked an
 
 Findings behind this runbook: [deployment-audit.md](deployment-audit.md). Image tags and promotion: [image-tagging.md](image-tagging.md) and [release-promotion.md](release-promotion.md).
 
+## First installation on a dedicated host
+
+Start from a clean shell in the standard checkout. Use a local Docker daemon
+and the same checkout, Compose project and deployment user for every run.
+This command publishes the standard ports, pulls missing pinned images,
+prepares the upload directory (it may adjust ownership of the mount root),
+initializes or migrates PostgreSQL and starts services. Confirm host isolation,
+firewall policy and backups first. It never imports MongoDB or resets data.
+
+1. Copy `.env.example` to a private `.env`. Set the identity, hostname, HTTPS
+   origin, managed Nginx directory and FDSNWS upstream as in section 5. Fill
+   in the client and event source hosts, PostgreSQL credentials, independent
+   signing keys, GeoServe credentials, mail and enabled tunnel settings in
+   section 3. Install the bastion keys and known hosts for SSH execution.
+2. Copy all nine `EHUB_*_IMAGE` references from the approved release record,
+   including Certbot. The operator verifies approval. The CLI enforces digest
+   pins and checks the legacy backend denylist. The Nginx image must include
+   OpenSSL. Keep existing project, volume and upload paths on a retry.
+3. Set `EHUB_GEOSERVE_DATA_DIR` to this host’s dataset root. Provide the
+   approved dataset under `dataload/` or restore compatible `pgdata/` with
+   its `PG_VERSION`. Check permissions for the deployment and container users.
+4. Choose one certificate workflow below. The operator host must resolve
+   the site and trust its issuer for the final HTTPS checks.
+
+| Workflow | Operator input |
+| --- | --- |
+| Private staging (default) | Keep `EHUB_TLS_MODE=provided`. Install `fullchain.pem` and its matching unencrypted `privkey.pem` under `https_data/certbot/conf/live/<EHUB_TLS_CERT_NAME>/`. The directory name defaults to the public hostname. Install the private CA in the operator trust store. |
+| Public HTTP-01 | Explicitly set `EHUB_TLS_MODE=http-01` and `EHUB_ACME_EMAIL`. Only select this with approval to accept the ACME terms and request a real certificate. Confirm public DNS and inbound TCP 80 first. A local challenge probe checks routing, not Internet reachability. |
+
+```sh
+./scripts/setup-commons.sh standard deploy
+```
+
+A valid matching pair skips issuance. Public first issuance loads an HTTP-only
+challenge server and probes a random file before calling Certbot. After database
+setup, the command starts the application, tests the rendered configuration
+with `nginx -t`, starts or reloads the proxy and verifies HTTPS, API readiness
+and a GeoServe lookup. Existing running services are preserved. Use the
+release upgrade procedure for changing deployed images.
+
+### Recovery and renewal
+
+- **Missing inputs or conflicts** — correct all reported settings, paths,
+  Docker permissions or port owners. Avoid sharing raw Compose output or logs
+  containing credentials. Check `docker compose ps -a` locally.
+- **Issuance failed** — keep the challenge configuration and certificate
+  state. Check DNS, firewall, webroot permissions, email and CA limits before
+  rerunning deploy. An existing HTTPS config blocks bootstrap. Restore the
+  matching certificate or renew it in place instead of deleting the config.
+- **Database failure** — keep the volume. Check the original credentials,
+  database health and migration history. If the backend is running with
+  pending migrations, schedule downtime, back up the database, stop only
+  `ehub-backend` with `docker compose stop ehub-backend`, run
+  `./scripts/setup-commons.sh standard migrate-schema`, then rerun deploy.
+- **Nginx or readiness failure** — check the certificate chain, upstream
+  names, trusted origin and GeoServe dataset. Use the individual commands in
+  section 5 to diagnose the failing step. A failed config test leaves the
+  previous render in place. Rerun deploy after correcting the cause.
+
+Have the host scheduler run the following from this checkout under the same
+deployment account and alert on nonzero exit. Public mode renews only the
+configured Certbot lineage. In provided mode, install the replacement pair
+through the private issuer first. Each successful invocation checks the pair,
+tests Nginx and reloads it, including when Certbot reports no change.
+
+```sh
+./scripts/setup-commons.sh standard renew
+```
+
 ## 1. Files
 
 | File | Purpose |
@@ -31,9 +100,9 @@ On the Docker host, before the first `docker compose up`:
 2. Ports 80 and 443 (Nginx) and 16000 (ringserver) are free and open as required. Port 7001 (WSTunnel, host network) must be reachable from the Docker bridge. See the firewall note in the [README](../README.md#wstunnel-troubleshooting-map).
 3. The subnet for the stack is available on the host. Standard Compose uses `172.21.0.0/16`, and dep-test uses `172.24.0.0/24`.
 4. Select the stack’s own PostgreSQL volume. The setup script creates it on first install and reuses it on later runs. Section 10 covers the legacy MongoDB source.
-5. `../hazdev-geoserve-ws` is checked out next to this repository. Compose builds the geoserve images from it, and the geoserve database data lives in its `data/` directory.
+5. Provide the GeoServe images and dataset described above. The default data root is `../hazdev-geoserve-ws/data`.
 6. SeisComP's FDSN web service listens on the host at port 8080. Nginx proxies `/fdsnws/` to `host.docker.internal:8080`.
-7. A TLS certificate exists for the site name in the Nginx config, under `https_data/certbot/conf/live/<domain>/`. Nginx doesn't start without it.
+7. Unless using explicit HTTP-01 bootstrap, a TLS certificate exists for the site name in the Nginx config, under `https_data/certbot/conf/live/<domain>/`. Nginx doesn't start without it.
 8. The bastion host setup is done: `sudo ./bastion/setup-host.sh` (see the [README](../README.md#reverse-ssh-bastion-registry)).
 9. `.env` is filled in from `.env.example` (section 3), including the image selection and preflight in section 4.
 
@@ -98,7 +167,7 @@ The Compose files assume one stack per Docker host. Run staging on its own VM; d
 | --- | --- | --- |
 | Project name | No `name:` in the Compose files, so it comes from the checkout directory name. | Set `COMPOSE_PROJECT_NAME`, for example `ehub-staging`. **Don't** add or change a project name on the production host: Compose would treat the running containers as a different project, and the fixed container names would then conflict. |
 | Container names | Fixed: `nginx-proxy`, `ehub-frontend`, `ehub-backend`, `ehub-postgres`, `ringserver`, `wstunnel-server`, and `mongodb` with the `legacy-mongodb` profile. Scripts and docs use these names. | They can only exist once per Docker host, which is one reason staging needs its own VM. |
-| Host ports | 80, 443, 16000, and 7001 (`wstunnel-server` uses host networking); `127.0.0.1:27017` with the `legacy-mongodb` profile. PostgreSQL publishes no host port. | Separate VM. Restrict access with the VM's firewall. |
+| Host ports | 80, 443, 16000, and 7001 (`wstunnel-server` uses host networking); `127.0.0.1:27017` with the `legacy-mongodb` profile. PostgreSQL publishes `127.0.0.1:5432`. | Separate VM. Restrict access with the VM's firewall. |
 | Network | `earthquake-hub-network`, subnet `172.21.0.0/16`, fixed IPs. Dep-test uses `earthquake-hub-network-dep-test` on `172.24.0.0/24`. | Staging still uses a separate VM. Run standard Compose and dep-test one at a time on a local host because they share published ports. |
 | Data | External volume `ehub-postgres-data` (and the legacy `earthquake-hub-mongodb-data`), `UPLOAD_HOST_DIR`, `ringserver-configs/{ring.conf,ring,auth}`, `../hazdev-geoserve-ws/data/`, `bastion/ssh/`. | Staging's own copies. Never mount production volumes or directories. Copying production data (it holds user accounts) needs separate approval. |
 | Secrets | `.env`, `bastion/ssh/` keys, certificates, ringserver `auth/`, the Nginx tunnel path secret. | Generate new values. Separate signing keys stop staging tokens from working on production and the other way round. |
@@ -158,9 +227,7 @@ docker compose exec nginx-proxy nginx -s reload
 ./scripts/setup-commons.sh standard verify --origin https://<site>
 ```
 
-For renewals, use the approved renewal mechanism and test then reload Nginx
-after new certificates are installed. With Certbot webroot, run
-`docker compose run --rm certbot renew` from the host's existing scheduler.
+For managed renewals, schedule `./scripts/setup-commons.sh standard renew` as described above.
 The health verification uses the host's normal TLS trust. It checks fresh
 browser config, API readiness, and a GeoServe place lookup. Verify SSE,
 DataLink, FDSNWS, and host services during acceptance.
