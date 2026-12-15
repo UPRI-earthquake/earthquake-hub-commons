@@ -1,0 +1,27 @@
+# Build the USGS data loader and internal JSON API from the same source revision.
+# Upstream's web build uses restricted registry images for the documentation UI.
+FROM debian:bookworm-slim AS ws
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+    apache2 libapache2-mod-php php-pgsql php-mbstring && \
+    rm -rf /var/lib/apt/lists/*
+RUN printf '%s\n' \
+      'AliasMatch "^/ws/geoserve/(places|regions|layers)(\.json)?$" "/var/www/geoserve/htdocs/$1.php"' \
+      'PassEnv DB_DSN DB_USER DB_PASS DB_SCHEMA' \
+      > /etc/apache2/conf-enabled/geoserve.conf
+COPY src/lib /var/www/geoserve/lib
+COPY src/conf /var/www/geoserve/conf
+COPY src/htdocs/places.php src/htdocs/regions.php src/htdocs/layers.php /var/www/geoserve/htdocs/
+ENV MOUNT_PATH=/ws/geoserve
+EXPOSE 80
+CMD ["apachectl", "-D", "FOREGROUND"]
+
+FROM postgis/postgis:17-3.6 AS db
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+    locales-all php-cli php-pgsql php-curl php-zip ca-certificates && rm -rf /var/lib/apt/lists/*
+COPY src/lib /hazdev-project/lib
+COPY --chown=postgres:postgres src/conf /hazdev-project/conf
+# Run after PostGIS initialization. Upstream's interactive prompts can log credentials.
+RUN printf '%s\n' '#!/bin/sh' 'set -eu' \
+    'php /hazdev-project/lib/pre-install.php --non-interactive --incremental >/dev/null 2>&1 || { echo "GeoServe incremental load failed. Check ScienceBase access and database settings." >&2; exit 1; }' \
+    'touch "$PGDATA/.data-load-complete"' > /docker-entrypoint-initdb.d/z_geoserve.sh && \
+    chmod 755 /docker-entrypoint-initdb.d/z_geoserve.sh

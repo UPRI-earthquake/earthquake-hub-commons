@@ -10,6 +10,9 @@ import tempfile
 from urllib.error import URLError
 
 import commons_edge
+import commons_deploy
+import commons_install
+import commons_checks
 
 ROOT = Path(__file__).resolve().parent.parent
 BACKEND_REPO = "https://github.com/UPRI-earthquake/earthquake-hub-backend.git"
@@ -25,10 +28,9 @@ STACKS = {
 
 
 def run(*args, capture=False, env=None, **options):
-    return subprocess.run(
-        args, cwd=ROOT, check=True, text=True, env=env,
-        stdout=subprocess.PIPE if capture else None, **options,
-    )
+    if capture:
+        options["stdout"] = subprocess.PIPE
+    return subprocess.run(args, cwd=ROOT, check=True, text=True, env=env, **options)
 
 
 def inspect(kind, name):
@@ -38,7 +40,7 @@ def inspect(kind, name):
     if result.returncode:
         if "no such" in result.stderr.lower():
             return None
-        raise ValueError(result.stderr.strip())
+        raise ValueError(f"Docker {kind} inspection failed.")
     return json.loads(result.stdout)[0]
 
 
@@ -48,17 +50,42 @@ def database_volume(service):
 
 
 class Stack:
-    def __init__(self, name):
+    def __init__(self, name, managed=False, renewal=False):
+        self.compose_input = None
+        self.output = commons_deploy.QUIET if managed else {}
         file, env_file, self.backend_name, self.mongo_name = STACKS[name]
         # Keep the operation tied to the named stack rather than shell file/profile overrides.
         self.compose_env = dict(os.environ)
         for key in ("COMPOSE_FILE", "COMPOSE_ENV_FILES", "COMPOSE_PROFILES"):
             self.compose_env.pop(key, None)
         self.compose = ("docker", "compose", "--env-file", env_file, "-f", file)
+        if renewal:
+            # Filter before interpolation so unrelated required app/DB variables
+            # cannot prevent the scheduler from renewing a certificate.
+            raw = json.loads(self.compose_run(
+                "--profile", "certificates", "config", "--no-interpolate", "--no-consistency",
+                "--format", "json", capture=True,
+            ).stdout)
+            self.network = raw["networks"]["app-network"]["name"]
+            services = raw["services"]
+            proxy = services["nginx-proxy"]
+            proxy.pop("depends_on", None)
+            proxy.pop("networks", None)
+            # Unresolved variable-based bind sources are typed as named volumes
+            # by Compose. Re-parse the short syntax after interpolation.
+            proxy["volumes"] = [m["source"] + ":" + m["target"] + ":ro" for m in proxy["volumes"]]
+            self.compose_input = json.dumps({"name": raw["name"], "services": {
+                "nginx-proxy": proxy, "certbot": services["certbot"],
+            }})
+            self.compose = (*self.compose[:-1], "-")
         model = json.loads(self.compose_run(
-            "--profile", "legacy-mongodb", "--profile", "certificates", "config", "--format", "json", capture=True,
+            "--profile", "legacy-mongodb", "--profile", "certificates",
+            "config", "--format", "json", capture=True,
         ).stdout)
+        self.project = model["name"]
         self.services = model["services"]
+        if renewal:
+            return
         self.backend = self.services[self.backend_name]
         self.deployment_env = self.backend["environment"]["EHUB_DEPLOYMENT_ENV"]
         if self.deployment_env not in ("development", "staging", "production"):
@@ -71,7 +98,9 @@ class Stack:
         self.image = self.backend["image"]
 
     def compose_run(self, *args, **options):
-        return run(*self.compose, *args, env=self.compose_env, **options)
+        if self.compose_input:
+            options["input"] = self.compose_input
+        return run(*self.compose, *args, env=self.compose_env, **{**self.output, **options})
 
     def volume_name(self, service_name):
         return self.volumes[database_volume(self.services[service_name])]["name"]
@@ -103,7 +132,7 @@ class Stack:
         env = dict(os.environ, **settings)
         env_flags = [arg for key in settings for arg in ("--env", key)]
         run("docker", "run", "--rm", *flags, "--network", self.network,
-            *env_flags, image, *command, env=env)
+            *env_flags, image, *command, env=env, **self.output)
 
     def prepare_uploads(self):
         (mount,) = (
@@ -130,26 +159,29 @@ class Stack:
             run(*args, "--mount", bind, self.image, "-ec", "test -w /uploads && test -x /uploads")
         print(f"Upload directory is writable by the backend: {source}", flush=True)
 
-    def setup(self, action):
+    def ensure_volume(self):
+        if not inspect("volume", self.pg_volume):
+            run("docker", "volume", "create", self.pg_volume)
+        print(f"Using PostgreSQL volume {self.pg_volume}.", flush=True)
+
+    def setup(self, action, uploads_ready=False):
         self.require_stopped_backend()
-        volume = inspect("volume", self.pg_volume)
         if action == "init":
             ensure_image(self.image)
-            self.prepare_uploads()
-            if not volume:
-                run("docker", "volume", "create", self.pg_volume)
-            print(f"{'Reusing' if volume else 'Created'} PostgreSQL volume {self.pg_volume}.",
-                  flush=True)
+            if not uploads_ready:
+                self.prepare_uploads()
+            self.ensure_volume()
             # Start a stopped existing database without recreating it (and losing local mappings).
             db = self.container(self.pg_name)
             if db and not db["State"]["Running"]:
                 self.compose_run("start", self.pg_name)
             self.compose_run("up", "-d", "--no-recreate", "--wait", "--wait-timeout", "90",
                              self.pg_name)
-        elif not volume:
+        elif not inspect("volume", self.pg_volume):
             raise ValueError(f"Volume {self.pg_volume} is missing. Use init for first setup.")
         self.require_database(self.pg_name)
         ensure_image(self.image)
+        self.require_stopped_backend()
         self.tool(self.image, dict(self.pg_env, NODE_ENV="production"),
                   "dumb-init", "npm", "run", "db:pg:migrate")
 
@@ -196,33 +228,56 @@ def main():
     parser.add_argument("stack", choices=STACKS)
     parser.add_argument("action")
     parser.add_argument("--origin", help="HTTPS origin to use for verify")
+    setup = parser.add_argument_group("standard init-env")
+    setup.add_argument("--host", help="Public Hub hostname without scheme or path")
+    setup.add_argument("--client-host", help="Override the sender UI origin host (default rs.local:3000)")
+    setup.add_argument("--event-source", help="Override the recorded SeisComP source (defaults to --host)")
+    setup.add_argument("--environment", choices=("development", "staging", "production"), default="development")
+    setup.add_argument("--release")
+    setup.add_argument("--acme-email", help="Opt into public HTTP-01 and accept the ACME terms")
     args = parser.parse_args()
-    actions = ("init", "migrate-schema", "preflight", "bootstrap-edge", "render-edge", "verify") if args.operation == "setup" else ("plan", "apply")
+    actions = (
+        "init-env", "check-integrations", "deploy", "renew", "init", "migrate-schema",
+        "preflight", "bootstrap-edge", "render-edge", "verify",
+    ) if args.operation == "setup" else ("plan", "apply")
     if args.action not in actions:
         parser.error(f"{args.operation} requires one of: {', '.join(actions)}")
     try:
-        stack = Stack(args.stack)
+        managed = args.action in {"deploy", "renew"}
+        if (managed or args.action in ("init-env", "check-integrations")) and args.stack != "standard":
+            parser.error("This action requires standard Commons")
+        if args.action == "init-env":
+            return commons_install.init_env(args)
+        if managed:
+            settings = commons_deploy.inputs(args.action)
+        stack = Stack(args.stack, managed=managed, renewal=args.action == "renew")
+        if args.action == "check-integrations":
+            return commons_checks.report(stack)
         if args.action == "preflight":
             return commons_edge.preflight(stack)
         if args.action == "verify":
             if not args.origin:
                 parser.error("verify requires --origin")
             return commons_edge.verify(stack, args.origin)
-        if args.action in {"bootstrap-edge", "render-edge"}:
-            if args.stack != "standard":
-                parser.error("edge rendering is available for standard Commons")
-            return commons_edge.write_edge(stack, bootstrap=args.action == "bootstrap-edge")
         lock_path = Path(tempfile.gettempdir()) / f"commons-{os.getuid()}-{stack.network}.lock"
         with lock_path.open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if args.action in {"bootstrap-edge", "render-edge"}:
+                if args.stack != "standard":
+                    parser.error("edge rendering is available for standard Commons")
+                return commons_edge.write_edge(stack, bootstrap=args.action == "bootstrap-edge")
+            if managed:
+                return commons_deploy.execute(stack, settings, args.action, ensure_image, inspect)
             if args.operation == "setup":
                 stack.setup(args.action)
             else:
                 stack.copy(args.action)
     except BlockingIOError:
-        parser.exit(1, "Another Commons database operation is running for this stack.\n")
+        parser.exit(1, "Another Commons operation is running for this stack.\n")
     except subprocess.CalledProcessError as error:
         # Avoid echoing arbitrary subprocess arguments or rendered configuration.
+        if managed:
+            parser.exit(1, f"Deployment failed (exit {error.returncode}). {commons_deploy.diagnostic(error.cmd)}\n")
         parser.exit(1, f"Command failed (exit {error.returncode}). See the output above.\n")
     except (OSError, KeyError, ValueError, URLError) as error:
         parser.exit(1, f"{error}\n")

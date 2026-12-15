@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parent.parent
 GENERATED = ROOT / "https_data/nginx.generated"
 CANONICAL = ROOT / "https_data/nginx.d/nginx.conf"
 HOST = r"[a-zA-Z0-9](?:[a-zA-Z0-9.-]*[a-zA-Z0-9])?"
-PINNED = r"[^\s@]+@sha256:[a-f0-9]{64}"
+PINNED = r"[a-z0-9][a-zA-Z0-9._:/-]*@sha256:[a-f0-9]{64}"
 RELEASE_SERVICES = (
     "ehub-frontend", "ehub-backend", "ehub-postgres", "nginx-proxy",
     "ringserver", "wstunnel-server", "geoserve-db", "geoserve-ws", "certbot",
@@ -63,12 +63,37 @@ def render_config(env, tunnel_prefix, bootstrap=False):
     return text
 
 
-def expected_config(stack, bootstrap=False):
+def valid_pair(stack):
+    # Certbot normally owns private files as root. Check them inside the
+    # pinned edge image, on a read-only mount, without exporting key material.
+    env, root = edge_settings(stack)
+    check = """
+cd "/etc/nginx/ssl/live/$1"
+openssl verify -partial_chain -trusted fullchain.pem -verify_hostname "$2" fullchain.pem
+cert=$(openssl x509 -in fullchain.pem -noout -pubkey)
+key=$(openssl pkey -in privkey.pem -pubout -passin pass:)
+test -n "$cert" && test "$cert" = "$key"
+"""
+    result = subprocess.run(
+        ["docker", "run", "--rm", "--network", "none", "--entrypoint", "sh",
+         "--mount", f"type=bind,source={root},target=/etc/nginx/ssl,readonly",
+         stack.services["nginx-proxy"]["image"], "-ec", check, "sh",
+         env["EHUB_TLS_CERT_NAME"], env["PUBLIC_SITE_HOST"]],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    if result.returncode in (125, 126, 127):
+        raise ValueError("Check Docker access and OpenSSL in the Nginx image.")
+    return result.returncode == 0
+
+
+def expected_config(stack, bootstrap=False, pair_validated=False):
     env, cert_root = edge_settings(stack)
     if not bootstrap:
         cert_dir = cert_root / "live" / env["EHUB_TLS_CERT_NAME"]
         # Validate the name before inspecting the host filesystem.
         config = render_config(env, stack.backend["environment"].get("TUNNEL_WSS_PATH_PREFIX"))
+        if pair_validated:
+            return config
         for name in ("fullchain.pem", "privkey.pem"):
             if not (cert_dir / name).is_file():
                 raise ValueError(f"Missing Nginx TLS file {name}. See the certificate bootstrap runbook.")
@@ -76,12 +101,20 @@ def expected_config(stack, bootstrap=False):
     return render_config(env, "", bootstrap=True)
 
 
-def write_edge(stack, bootstrap=False):
-    content = expected_config(stack, bootstrap)
+def write_edge(stack, bootstrap=False, pair_validated=False):
+    content = expected_config(stack, bootstrap, pair_validated)
     GENERATED.mkdir(mode=0o750, exist_ok=True)
     current = GENERATED / "nginx.conf"
-    if bootstrap and current.is_file() and "listen 443 ssl;" in current.read_text():
-        raise ValueError("The generated directory already has a TLS configuration.")
+    if bootstrap and (
+        any(path != current for path in GENERATED.glob("*.conf"))
+        or (current.exists() and current.read_text() != content)
+    ):
+        raise ValueError("The generated directory already has a different configuration. Refusing bootstrap.")
+    install_config(current, content)
+    print("Rendered standard Nginx configuration.")
+
+
+def install_config(current, content):
     # The rendered tunnel route may contain a private path suffix.
     with tempfile.NamedTemporaryFile(dir=GENERATED, mode="w", encoding="utf-8", delete=False) as fh:
         temp = Path(fh.name)
@@ -91,30 +124,41 @@ def write_edge(stack, bootstrap=False):
             os.replace(temp, current)
         finally:
             temp.unlink(missing_ok=True)
-    print("Rendered standard Nginx configuration.")
 
 
-def preflight(stack):
+def validate_release(stack):
+    env, _ = edge_settings(stack)
+    try:
+        site = urlsplit(env["PUBLIC_SITE_ORIGIN"])
+        if site.port == 0:
+            raise ValueError
+    except ValueError:
+        raise ValueError("Check PUBLIC_SITE_ORIGIN and its port.")
+    if site.scheme != "https" or site.hostname != env["PUBLIC_SITE_HOST"].lower() or (
+        site.username or site.password or site.path not in {"", "/"} or site.query or site.fragment
+    ):
+        raise ValueError("PUBLIC_SITE_ORIGIN must be an HTTPS origin for PUBLIC_SITE_HOST.")
+    invalid = [name for name in RELEASE_SERVICES
+               if "@" in stack.services[name]["image"] and not re.fullmatch(
+                   PINNED, stack.services[name]["image"])]
+    if invalid:
+        raise ValueError("Invalid image digest for: " + ", ".join(invalid))
+
+
+def preflight(stack, pair_validated=False):
     if stack.deployment_env in {"staging", "production"}:
         if stack.backend_name != "ehub-backend":
             raise ValueError("Use standard Commons for a staging or production release preflight.")
         env, cert_root = edge_settings(stack)
-        site = urlsplit(env["PUBLIC_SITE_ORIGIN"])
-        if site.scheme != "https" or site.hostname != env["PUBLIC_SITE_HOST"].lower() or (
-            site.username or site.password or site.path not in {"", "/"} or site.query or site.fragment
-        ):
-            raise ValueError("PUBLIC_SITE_ORIGIN must be an HTTPS origin for PUBLIC_SITE_HOST.")
-        missing = [name for name in RELEASE_SERVICES
-                   if not re.fullmatch(PINNED, stack.services[name]["image"])]
-        if missing:
-            raise ValueError("Set digest-pinned images for: " + ", ".join(missing))
+        validate_release(stack)
         if not (GENERATED / "nginx.conf").is_file() or (
-            (GENERATED / "nginx.conf").read_text() != expected_config(stack)
+            (GENERATED / "nginx.conf").read_text() != expected_config(stack, pair_validated=pair_validated)
         ):
             raise ValueError("Render the current TLS configuration with setup-commons.sh standard render-edge.")
-        name = env["EHUB_TLS_CERT_NAME"]
-        subprocess.run(("openssl", "x509", "-checkend", "0", "-noout",
-                        "-in", str(cert_root / "live" / name / "fullchain.pem")), check=True)
+        if not pair_validated:
+            name = env["EHUB_TLS_CERT_NAME"]
+            subprocess.run(("openssl", "x509", "-checkend", "0", "-noout",
+                            "-in", str(cert_root / "live" / name / "fullchain.pem")), check=True)
     print(f"Deployment preflight passed for {stack.deployment_env}.")
 
 

@@ -61,7 +61,7 @@ services:
       REACT_APP_GA_MEASUREMENT_ID: ${REACT_APP_GA_MEASUREMENT_ID:-}
       REACT_APP_DEFAULT_RINGSERVER_USERNAME: ${REACT_APP_DEFAULT_RINGSERVER_USERNAME:-}
       REACT_APP_VERSION: ${REACT_APP_VERSION:-}
-    image: "${EHUB_FRONTEND_IMAGE:-ghcr.io/upri-earthquake/earthquake-hub-frontend:${EHUB_APP_TAG:-latest}}"
+    image: "${EHUB_FRONTEND_IMAGE:-ghcr.io/upri-earthquake/earthquake-hub-frontend:${EHUB_APP_TAG:-${EHUB_RELEASE:-latest}}}"
     depends_on:
       - "ehub-backend"
     expose:
@@ -224,7 +224,7 @@ services:
       ehub-postgres:
         condition: service_healthy
     # Standard deployments select a backend explicitly until the production alias is compatible.
-    image: "${EHUB_BACKEND_IMAGE:-${EHUB_APP_TAG:+ghcr.io/upri-earthquake/earthquake-hub-backend:${EHUB_APP_TAG:-}}}"
+    image: "${EHUB_BACKEND_IMAGE:-${EHUB_APP_TAG:+ghcr.io/upri-earthquake/earthquake-hub-backend:}${EHUB_APP_TAG:-${EHUB_RELEASE:+ghcr.io/upri-earthquake/earthquake-hub-backend:${EHUB_RELEASE:-}}}}"
     healthcheck:
       test:
         - CMD
@@ -316,7 +316,7 @@ services:
       app-network:
         ipv4_address: 172.21.0.5
 
-  # Install the venue dataset separately and keep database files outside the checkout.
+  # The GeoServe image loads its dataset on first start. Keep pgdata outside the checkout.
   geoserve-db:
     image: "${EHUB_GEOSERVE_DB_IMAGE:-usgs/hazdev-geoserve-db:latest}"
     environment:
@@ -333,13 +333,13 @@ services:
       - POSTGRES_PASSWORD=${POSTGRES_PASSWORD}
     volumes:
       - ${EHUB_GEOSERVE_DATA_DIR:-../hazdev-geoserve-ws/data}/dataload:/tmp/dataload
-      - ${EHUB_GEOSERVE_DATA_DIR:-../hazdev-geoserve-ws/data}/pgdata:/var/lib/postgresqsl/data/pgdata
+      - ${EHUB_GEOSERVE_DATA_DIR:-../hazdev-geoserve-ws/data}/pgdata:${PGDATA:-/var/lib/postgresqsl/data/pgdata}
     healthcheck:
       test: ['CMD-SHELL', 'pg_isready -h 127.0.0.1 -U "$$DB_ADMIN_USER" -d "$$DB_NAME"']
       interval: 10s
       timeout: 5s
       retries: 12
-      start_period: 30s
+      start_period: 60m
     networks:
       app-network:
         ipv4_address: 172.21.0.6

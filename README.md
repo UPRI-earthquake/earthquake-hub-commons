@@ -11,6 +11,14 @@ This repository integrates all the essential programs necessary for hosting a ci
 - `RSHAKE_ALERT_SHARED_SECRET` remains available in the hub backend environment (compose `.env`) as an optional static global fallback.
 - If the backend global secret is unset, per-device credentials still work and legacy proxy-only access remains backward compatible for devices that have not synced a credential yet.
 
+## Standard deployment
+
+See [first installation](docs/deployment-runbook.md#first-installation-on-a-dedicated-host)
+for `standard init-env`, certificate choices and the one-command
+`./scripts/setup-commons.sh standard deploy` workflow. The runbook covers
+[GeoServe setup](docs/deployment-runbook.md#geoserve) and
+[station and host checks](docs/deployment-runbook.md#integration-checks-after-startup).
+
 ## Deployment Testing
 Use the [Commons runbook](docs/deployment-runbook.md#first-install-and-normal-startup) to prepare the database and upload directory before starting dep-test or standard Commons.
 
