@@ -74,6 +74,9 @@ jobs:
       - name: Check scripts, YAML and committed files
         run: bash .github/scripts/validate-static.sh
 
+      - name: Test deployment helpers
+        run: python3 -m unittest discover -s tests
+
 
   candidate-smoke:
     name: Pinned candidate dep-test
