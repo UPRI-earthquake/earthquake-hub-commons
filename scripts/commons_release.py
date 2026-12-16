@@ -1,5 +1,6 @@
 """Apply approved, digest-pinned Hub image pairs to an initialized Commons stack."""
 import fcntl
+from functools import partial
 import hashlib
 from http.client import HTTPException
 import json
@@ -121,13 +122,13 @@ def check_running(stack, pins):
             raise ValueError(f"{name} is running a different image from the configured digest.")
 
 
-def verify(stack, pins):
+def verify(stack, pins, local_edge=False):
     check_running(stack, pins)
     env, _ = commons_edge.edge_settings(stack)
-    commons_edge.verify(stack, env["PUBLIC_SITE_ORIGIN"])
+    commons_edge.verify(stack, env["PUBLIC_SITE_ORIGIN"], local_edge=local_edge)
 
 
-def update(get_stack, env_file, pins, services):
+def update(get_stack, env_file, pins, services, verify_edge):
     write_pins(env_file, pins)
     updated = get_stack()
     for name, image in pins.items():
@@ -137,7 +138,7 @@ def update(get_stack, env_file, pins, services):
                         "--wait-timeout", "90", *services, timeout=150)
     for attempt in range(3):
         try:
-            verify(updated, pins)
+            verify_edge(updated, pins)
             return
         except ERRORS:
             if attempt == 2:
@@ -149,7 +150,7 @@ def save_state(path, state):
     atomic_write(path, json.dumps(state, indent=2) + "\n")
 
 
-def recover(state, path, get_stack, env_file):
+def recover(state, path, get_stack, env_file, verify_edge):
     previous = {name: pinned(name, state["previous"][name]) for name in IMAGE_VARS}
     services = state["services"]
     if not services or services != [name for name in IMAGE_VARS if name in services]:
@@ -157,7 +158,7 @@ def recover(state, path, get_stack, env_file):
     state["status"] = "recovery_required"
     save_state(path, state)
     print("Restoring the previous image pins.", flush=True)
-    update(get_stack, env_file, previous, services)
+    update(get_stack, env_file, previous, services, verify_edge)
     state["status"] = "failed"
     save_state(path, state)
     print("Verified the previous image pair after rollback.", flush=True)
@@ -202,6 +203,10 @@ def execute(args, config, get_stack):
         raise ValueError("The configured channel does not match the host environment.")
     if args.release_action == "poll" and environment != "staging":
         raise ValueError("Scheduled deploys are limited to staging. Use plan and apply in production.")
+    local_edge = config.get("verify_local_edge", False)
+    if not isinstance(local_edge, bool):
+        raise ValueError("verify_local_edge must be true or false.")
+    verify_edge = partial(verify, local_edge=local_edge)
     stack = get_stack()
     env_file = commons_edge.ROOT / ".env"
     state_path = args.config.with_name("release-state.json")
@@ -213,7 +218,7 @@ def execute(args, config, get_stack):
         if args.release_action == "recover" or (
             args.release_action == "poll" and state["status"] == "pending"
         ):
-            return recover(state, state_path, get_stack, env_file)
+            return recover(state, state_path, get_stack, env_file, verify_edge)
         raise ValueError("An interrupted deploy needs recovery. Run standard release recover.")
     if args.release_action == "recover":
         print("No pending deployment to recover.")
@@ -242,7 +247,7 @@ def execute(args, config, get_stack):
     if "ehub-backend" in services and not (args.release_action == "apply" and args.allow_backend):
         raise ValueError("Backend changes require an operator and --allow-backend after compatibility review.")
 
-    verify(stack, current)
+    verify_edge(stack, current)
 
     # Pre-pull with candidate pins without changing the live .env.
     get_stack(candidate).compose_run("pull", *services, timeout=300)
@@ -250,10 +255,10 @@ def execute(args, config, get_stack):
              "release_id": release["release_id"], "services": services}
     save_state(state_path, state)
     try:
-        update(get_stack, env_file, candidate, services)
+        update(get_stack, env_file, candidate, services, verify_edge)
     except ERRORS:
         try:
-            recover(state, state_path, get_stack, env_file)
+            recover(state, state_path, get_stack, env_file, verify_edge)
         except ERRORS:
             raise ValueError("Deployment and rollback failed. Release remains pending. Inspect the stack and run recover.") from None
         raise ValueError(f"Release {release['release_id']} failed verification or activation and was rolled back.") from None

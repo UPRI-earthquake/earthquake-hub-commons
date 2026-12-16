@@ -162,23 +162,46 @@ def preflight(stack, pair_validated=False):
     print(f"Deployment preflight passed for {stack.deployment_env}.")
 
 
-def verify(stack, origin):
+def read_health_endpoint(url, resolve=None):
+    if resolve is None:
+        with urlopen(url, timeout=10) as response:
+            if response.geturl() != url or response.status != 200:
+                raise ValueError("The health endpoint did not return HTTP 200 at the expected URL.")
+            return json.load(response), ",".join(response.headers.get_all("Cache-Control", []))
+    result = subprocess.run(
+        ["curl", "--disable", "--silent", "--show-error", "--noproxy", "*", "--max-time", "10",
+         "--resolve", resolve, "--write-out", "\n%{http_code}\n%header{cache-control}", url],
+        capture_output=True, text=True,
+    )
+    if result.returncode:
+        raise ValueError(f"The local HTTPS check failed: {result.stderr.strip()}")
+    body, status, cache_control = result.stdout.rsplit("\n", 2)
+    if status != "200":
+        raise ValueError(f"The local health endpoint returned HTTP {status}; expected HTTP 200.")
+    return json.loads(body), cache_control
+
+
+def verify(stack, origin, local_edge=False):
     parsed = urlsplit(origin)
     if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password or (
         parsed.path not in {"", "/"} or parsed.query or parsed.fragment
     ):
         raise ValueError("Provide a trusted HTTPS origin, such as https://ehub.local.")
     origin = origin.rstrip("/")
-    with urlopen(origin + "/config.js", timeout=10) as response:
-        if response.geturl() != origin + "/config.js":
-            raise ValueError("The runtime config route redirected to another URL.")
-        if "no-store" not in ",".join(response.headers.get_all("Cache-Control", [])):
-            raise ValueError("The edge did not mark /config.js as no-store.")
-        if json.load(response).get("deploymentEnvironment") != stack.deployment_env:
-            raise ValueError("The running frontend deployment identity does not match Compose.")
-    with urlopen(origin + "/api/ready", timeout=10) as response:
-        if response.geturl() != origin + "/api/ready" or json.load(response).get("ready") is not True:
-            raise ValueError("The public API readiness response is not ready.")
+    resolve = None
+    if local_edge:
+        if not re.fullmatch(HOST, parsed.hostname):
+            raise ValueError("The local edge check requires an HTTPS hostname.")
+        resolve = f"{parsed.hostname}:{parsed.port or 443}:127.0.0.1"
+
+    config, cache_control = read_health_endpoint(origin + "/config.js", resolve)
+    if "no-store" not in cache_control:
+        raise ValueError("The edge did not mark /config.js as no-store.")
+    if config.get("deploymentEnvironment") != stack.deployment_env:
+        raise ValueError("The running frontend deployment identity does not match Compose.")
+    readiness, _ = read_health_endpoint(origin + "/api/ready", resolve)
+    if readiness.get("ready") is not True:
+        raise ValueError("The API readiness response is not ready.")
     print("Edge and PostgreSQL readiness passed.")
     if stack.backend_name == "ehub-backend":
         script = """
