@@ -95,6 +95,20 @@ class ReleaseTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "already failed"):
             self.execute(record)
 
+    def test_local_edge_selection_is_used_during_apply_and_rollback(self):
+        self.config["verify_local_edge"] = True
+        record = manifest()
+        updated = Mock()
+        self.get_stack.side_effect = [self.stack, updated, updated, self.stack]
+        _, candidate, _ = release.read_manifest(json.dumps(record))
+        updated.services = {name: {"image": image} for name, image in candidate.items()}
+        release.verify.side_effect = [None, ValueError("bad"), ValueError("bad"), ValueError("bad"), None]
+        with patch.object(release.time, "sleep"):
+            with self.assertRaisesRegex(ValueError, "rolled back"):
+                self.execute(record)
+        self.assertEqual(release.verify.call_count, 5)
+        self.assertTrue(all(call.kwargs["local_edge"] for call in release.verify.call_args_list))
+
     def test_interrupted_deploy_recovers_before_fetching_a_release(self):
         self.state.write_text(json.dumps({
             "status": "pending",

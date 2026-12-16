@@ -50,6 +50,20 @@ credential files at `0600`. The service uses the local Docker socket and runs
 with Docker administrative access. Run the manual release commands below with
 the same account as the service so they share the Commons operation lock.
 
+If the VM cannot reach its own staging hostname through the public IP, but
+HTTPS works through local Nginx, use the local edge check:
+
+```sh
+./scripts/setup-commons.sh standard verify \
+  --origin https://staging-earthquake.up.edu.ph --local-edge
+```
+
+Set `"verify_local_edge": true` in `/etc/ehub/deploy.json` to use the same
+check during deployment and recovery. This mode requires curl 7.84 or newer.
+Only the health requests use loopback. The hostname and certificate are
+still validated against the configured HTTPS origin. Check site access
+separately from a DilNet/VPN client.
+
 For a private Commons repository, add `"github_token_file": "/etc/ehub/github-token"`
 to the config and provision a token with read access to Commons contents.
 For private GHCR images, authenticate Docker as the service account with a

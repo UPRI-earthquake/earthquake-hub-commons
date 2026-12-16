@@ -229,6 +229,8 @@ def main():
     parser.add_argument("stack", choices=STACKS)
     parser.add_argument("action")
     parser.add_argument("--origin", help="HTTPS origin to use for verify")
+    parser.add_argument("--local-edge", action="store_true",
+                        help="Connect verify to loopback while retaining the HTTPS hostname")
     setup = parser.add_argument_group("standard init-env")
     setup.add_argument("--host", help="Public Hub hostname without scheme or path")
     setup.add_argument("--client-host", help="Override the sender UI origin host (default rs.local:3000)")
@@ -251,6 +253,8 @@ def main():
         parser.error(f"{args.operation} requires one of: {', '.join(actions)}")
     if (args.action == "release") != bool(args.release_action):
         parser.error("Use standard release with plan, apply, poll, or recover.")
+    if args.local_edge and args.action != "verify":
+        parser.error("--local-edge is available with verify")
     try:
         if args.action == "release":
             if args.stack != "standard":
@@ -271,7 +275,7 @@ def main():
         if args.action == "verify":
             if not args.origin:
                 parser.error("verify requires --origin")
-            return commons_edge.verify(stack, args.origin)
+            return commons_edge.verify(stack, args.origin, local_edge=args.local_edge)
         lock_path = Path(tempfile.gettempdir()) / f"commons-{os.getuid()}-{stack.network}.lock"
         with lock_path.open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
