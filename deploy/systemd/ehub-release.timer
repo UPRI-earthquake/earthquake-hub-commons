@@ -1,0 +1,9 @@
+[Unit]
+Description=Poll for an approved Earthquake Hub staging release
+
+[Timer]
+OnActiveSec=30s
+OnUnitInactiveSec=2min
+
+[Install]
+WantedBy=timers.target
