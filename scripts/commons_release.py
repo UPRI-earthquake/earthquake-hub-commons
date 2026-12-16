@@ -1,0 +1,270 @@
+"""Apply approved, digest-pinned Hub image pairs to an initialized Commons stack."""
+import fcntl
+import hashlib
+from http.client import HTTPException
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+import time
+from urllib.error import URLError
+from urllib.request import HTTPRedirectHandler, Request, build_opener
+
+import commons_edge
+
+CHANNELS = {"staging": ("staging", "staging"), "latest": ("production", "main"),
+            "stable": ("production", "main")}
+IMAGE_VARS = {"ehub-frontend": "EHUB_FRONTEND_IMAGE", "ehub-backend": "EHUB_BACKEND_IMAGE"}
+BEGIN = "# BEGIN COMMONS RELEASE IMAGE PINS"
+END = "# END COMMONS RELEASE IMAGE PINS"
+BLOCK = re.compile(rf"(?m)^{BEGIN}\n[^\n]*\n[^\n]*\n{END}\n\Z")
+ERRORS = (OSError, ValueError, KeyError, subprocess.SubprocessError, HTTPException)
+
+
+def pinned(service, image):
+    repo = f"ghcr.io/upri-earthquake/earthquake-hub-{service[5:]}"
+    if not isinstance(image, str) or not re.fullmatch(
+        re.escape(repo) + r"(?::[A-Za-z0-9._-]+)?@sha256:[a-f0-9]{64}", image
+    ):
+        raise ValueError(f"{service} requires a digest from {repo}.")
+    return repo + "@" + image.split("@")[1]
+
+
+def read_manifest(raw):
+    release = json.loads(raw)
+    if not isinstance(release, dict) or set(release) != {
+        "release_id", "commons_revision", "frontend_image", "backend_image"
+    }:
+        raise ValueError("Invalid release record fields.")
+    if not isinstance(release["release_id"], str) or not re.fullmatch(
+        r"[A-Za-z0-9][A-Za-z0-9._-]{0,79}", release["release_id"]
+    ):
+        raise ValueError("Invalid release ID.")
+    revision = release["commons_revision"]
+    if not isinstance(revision, str) or not re.fullmatch(r"[a-f0-9]{40}", revision):
+        raise ValueError("Commons revision must be a full Git commit SHA.")
+    pins = {service: pinned(service, release[service[5:] + "_image"]) for service in IMAGE_VARS}
+    normalized = {**release, "frontend_image": pins["ehub-frontend"],
+                  "backend_image": pins["ehub-backend"]}
+    approval = hashlib.sha256(json.dumps(normalized, sort_keys=True).encode()).hexdigest()
+    return normalized, pins, approval
+
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+def fetch_manifest(channel, branch, token_file):
+    url = (
+        "https://api.github.com/repos/UPRI-earthquake/earthquake-hub-commons"
+        f"/contents/deploy/channels/{channel}.json?ref={branch}"
+    )
+    headers = {"Accept": "application/vnd.github.raw+json"}
+    if token_file:
+        headers["Authorization"] = "Bearer " + Path(token_file).read_text().strip()
+    try:
+        with build_opener(NoRedirect()).open(Request(url, headers=headers), timeout=15) as response:
+            raw = response.read(8193)
+    except URLError as error:
+        raise ValueError(f"Could not read the {channel} release record from GitHub.") from error
+    if len(raw) > 8192:
+        raise ValueError("Release record exceeds 8 KiB.")
+    return read_manifest(raw)
+
+
+def atomic_write(path, content):
+    if path.is_symlink():
+        raise ValueError(f"Use a regular file for {path.name}.")
+    with tempfile.NamedTemporaryFile(dir=path.parent, mode="w", delete=False) as handle:
+        temporary = Path(handle.name)
+        try:
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+            os.replace(temporary, path)
+            directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
+def write_pins(path, pins):
+    with path.open(newline="") as handle:
+        current = handle.read()
+    base = BLOCK.sub("", current)
+    if BEGIN in base or END in base:
+        raise ValueError("The managed image block must appear once at the end of .env.")
+    lines = [BEGIN, *(f"{key}={pins[service]}" for service, key in IMAGE_VARS.items()), END]
+    separator = "\n" if current and not base.endswith("\n") else ""
+    atomic_write(path, base + separator + "\n".join(lines) + "\n")
+
+
+def check_running(stack, pins):
+    for name, image in pins.items():
+        container = stack.container(name)
+        if not container or not container["State"]["Running"]:
+            raise ValueError(f"Start the established {name} baseline before applying a release.")
+        settings = container["Config"]
+        labels = settings["Labels"] or {}
+        if (labels.get("com.docker.compose.project"), labels.get("com.docker.compose.service"),
+            labels.get("com.docker.compose.project.working_dir")) != (
+                stack.project, name, str(commons_edge.ROOT)
+        ):
+            raise ValueError(f"{name} belongs to a different Compose stack.")
+        if pinned(name, settings["Image"]) != image:
+            raise ValueError(f"{name} is running a different image from the configured digest.")
+
+
+def verify(stack, pins):
+    check_running(stack, pins)
+    env, _ = commons_edge.edge_settings(stack)
+    commons_edge.verify(stack, env["PUBLIC_SITE_ORIGIN"])
+
+
+def update(get_stack, env_file, pins, services):
+    write_pins(env_file, pins)
+    updated = get_stack()
+    for name, image in pins.items():
+        if pinned(name, updated.services[name]["image"]) != image:
+            raise ValueError(f"Compose did not select the configured digest for {name}.")
+    updated.compose_run("up", "-d", "--no-deps", "--pull", "never", "--wait",
+                        "--wait-timeout", "90", *services, timeout=150)
+    for attempt in range(3):
+        try:
+            verify(updated, pins)
+            return
+        except ERRORS:
+            if attempt == 2:
+                raise
+            time.sleep(2)
+
+
+def save_state(path, state):
+    atomic_write(path, json.dumps(state, indent=2) + "\n")
+
+
+def recover(state, path, get_stack, env_file):
+    previous = {name: pinned(name, state["previous"][name]) for name in IMAGE_VARS}
+    services = state["services"]
+    if not services or services != [name for name in IMAGE_VARS if name in services]:
+        raise ValueError("Invalid services in pending release state.")
+    state["status"] = "recovery_required"
+    save_state(path, state)
+    print("Restoring the previous image pins.", flush=True)
+    update(get_stack, env_file, previous, services)
+    state["status"] = "failed"
+    save_state(path, state)
+    print("Verified the previous image pair after rollback.", flush=True)
+
+
+def run_release(args, stack_type):
+    config = json.loads(args.config.read_text())
+    if not isinstance(config, dict) or not {"environment", "channel", "project", "origin"} <= config.keys():
+        raise ValueError("Host config requires environment, channel, project, and origin.")
+    # Resolve the local .env without ambient image, Compose, or Docker context overrides.
+    env = {key: os.environ[key] for key in ("PATH", "HOME", "DOCKER_CONFIG") if key in os.environ}
+    env["DOCKER_HOST"] = "unix:///var/run/docker.sock"
+
+    def get_stack(pins=None):
+        overrides = {IMAGE_VARS[name]: value for name, value in (pins or {}).items()}
+        stack = stack_type("standard", env={**env, **overrides})
+        edge_env, _ = commons_edge.edge_settings(stack)
+        if (stack.deployment_env, stack.project, edge_env["PUBLIC_SITE_ORIGIN"].rstrip("/")) != (
+            config["environment"], config["project"], config["origin"]
+        ):
+            raise ValueError("Host environment, Compose project, or HTTPS origin did not match the deploy config.")
+        return stack
+
+    stack = get_stack()
+    lock_path = Path(tempfile.gettempdir()) / f"commons-{os.getuid()}-{stack.network}.lock"
+    with lock_path.open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            execute(args, config, get_stack)
+        except subprocess.TimeoutExpired as error:
+            raise ValueError("A deployment command timed out. Review the release journal.") from error
+        except HTTPException as error:
+            raise ValueError("Release verification failed. Check the Commons HTTPS origin.") from error
+
+
+def execute(args, config, get_stack):
+    channel = config["channel"]
+    if not isinstance(channel, str) or channel not in CHANNELS:
+        raise ValueError("Channel must be staging, latest, or stable.")
+    environment, branch = CHANNELS[channel]
+    if config["environment"] != environment:
+        raise ValueError("The configured channel does not match the host environment.")
+    if args.release_action == "poll" and environment != "staging":
+        raise ValueError("Scheduled deploys are limited to staging. Use plan and apply in production.")
+    stack = get_stack()
+    env_file = commons_edge.ROOT / ".env"
+    state_path = args.config.with_name("release-state.json")
+    state = json.loads(state_path.read_text()) if state_path.exists() else {}
+    scope = [environment, config["project"], config["origin"], str(commons_edge.ROOT)]
+    if state and state["scope"] != scope:
+        raise ValueError("Release state belongs to a different Commons stack.")
+    if state.get("status") in {"pending", "recovery_required"}:
+        if args.release_action == "recover" or (
+            args.release_action == "poll" and state["status"] == "pending"
+        ):
+            return recover(state, state_path, get_stack, env_file)
+        raise ValueError("An interrupted deploy needs recovery. Run standard release recover.")
+    if args.release_action == "recover":
+        print("No pending deployment to recover.")
+        return
+    release, candidate, approval = fetch_manifest(channel, branch, config.get("github_token_file"))
+    revision = subprocess.check_output(
+        ["git", "rev-parse", "HEAD"], cwd=commons_edge.ROOT, text=True
+    ).strip()
+    if subprocess.check_output(
+        ["git", "status", "--porcelain", "--untracked-files=no"], cwd=commons_edge.ROOT, text=True
+    ).strip():
+        raise ValueError("Use a clean, reviewed Commons checkout before deploying.")
+    if release["commons_revision"] != revision:
+        raise ValueError(f"Release {release['release_id']} requires a different Commons revision.")
+    current = {name: pinned(name, stack.services[name]["image"]) for name in IMAGE_VARS}
+    services = [name for name in IMAGE_VARS if current[name] != candidate[name]]
+    check_running(stack, current)
+    print(json.dumps({"channel": channel, **release, "services_to_update": services,
+                      "approval": approval}, indent=2), flush=True)
+    if args.release_action == "plan" or not services:
+        return
+    if args.release_action == "apply" and args.approve != approval:
+        raise ValueError("Approval fingerprint did not match. Run plan and approve the exact release.")
+    if state.get("status") == "failed" and state.get("approval") == approval:
+        raise ValueError("This release already failed. Publish a new release ID after addressing the failure.")
+    if "ehub-backend" in services and not (args.release_action == "apply" and args.allow_backend):
+        raise ValueError("Backend changes require an operator and --allow-backend after compatibility review.")
+
+    verify(stack, current)
+
+    # Pre-pull with candidate pins without changing the live .env.
+    get_stack(candidate).compose_run("pull", *services, timeout=300)
+    state = {"status": "pending", "scope": scope, "approval": approval, "previous": current,
+             "release_id": release["release_id"], "services": services}
+    save_state(state_path, state)
+    try:
+        update(get_stack, env_file, candidate, services)
+    except ERRORS:
+        try:
+            recover(state, state_path, get_stack, env_file)
+        except ERRORS:
+            raise ValueError("Deployment and rollback failed. Release remains pending. Inspect the stack and run recover.") from None
+        raise ValueError(f"Release {release['release_id']} failed verification or activation and was rolled back.") from None
+    state["status"] = "applied"
+    save_state(state_path, state)
+    print(f"Applied and verified release {release['release_id']}.", flush=True)
+
+
+if __name__ == "__main__":
+    for channel in CHANNELS:
+        record = commons_edge.ROOT / "deploy/channels" / f"{channel}.json"
+        if record.is_file():
+            read_manifest(record.read_bytes())
+            print(f"Validated {record.name}.")

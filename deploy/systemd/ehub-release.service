@@ -1,0 +1,12 @@
+[Unit]
+Description=Check for an approved Earthquake Hub staging release
+Wants=network-online.target
+After=network-online.target docker.service
+Requires=docker.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/ehub/commons
+ExecStart=/opt/ehub/commons/scripts/setup-commons.sh standard release poll --config /etc/ehub/deploy.json
+TimeoutStartSec=15min
+UMask=0077

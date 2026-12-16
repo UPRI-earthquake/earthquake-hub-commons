@@ -13,6 +13,7 @@ import commons_edge
 import commons_deploy
 import commons_install
 import commons_checks
+import commons_release
 
 ROOT = Path(__file__).resolve().parent.parent
 BACKEND_REPO = "https://github.com/UPRI-earthquake/earthquake-hub-backend.git"
@@ -33,9 +34,9 @@ def run(*args, capture=False, env=None, **options):
     return subprocess.run(args, cwd=ROOT, check=True, text=True, env=env, **options)
 
 
-def inspect(kind, name):
+def inspect(kind, name, env=None):
     result = subprocess.run(
-        ["docker", kind, "inspect", name], capture_output=True, text=True,
+        ["docker", kind, "inspect", name], capture_output=True, text=True, env=env,
     )
     if result.returncode:
         if "no such" in result.stderr.lower():
@@ -50,12 +51,12 @@ def database_volume(service):
 
 
 class Stack:
-    def __init__(self, name, managed=False, renewal=False):
+    def __init__(self, name, managed=False, renewal=False, env=None):
         self.compose_input = None
         self.output = commons_deploy.QUIET if managed else {}
         file, env_file, self.backend_name, self.mongo_name = STACKS[name]
         # Keep the operation tied to the named stack rather than shell file/profile overrides.
-        self.compose_env = dict(os.environ)
+        self.compose_env = dict(os.environ if env is None else env)
         for key in ("COMPOSE_FILE", "COMPOSE_ENV_FILES", "COMPOSE_PROFILES"):
             self.compose_env.pop(key, None)
         self.compose = ("docker", "compose", "--env-file", env_file, "-f", file)
@@ -106,7 +107,7 @@ class Stack:
         return self.volumes[database_volume(self.services[service_name])]["name"]
 
     def container(self, service_name):
-        return inspect("container", self.services[service_name]["container_name"])
+        return inspect("container", self.services[service_name]["container_name"], env=self.compose_env)
 
     def require_stopped_backend(self):
         # Check the fixed container name even if it belongs to a different Compose project.
@@ -235,14 +236,26 @@ def main():
     setup.add_argument("--environment", choices=("development", "staging", "production"), default="development")
     setup.add_argument("--release")
     setup.add_argument("--acme-email", help="Opt into public HTTP-01 and accept the ACME terms")
+    release = parser.add_argument_group("standard release")
+    release.add_argument("release_action", nargs="?", choices=("plan", "apply", "poll", "recover"))
+    release.add_argument("--config", type=Path, default=Path("/etc/ehub/deploy.json"))
+    release.add_argument("--approve", help="Approval fingerprint from release plan")
+    release.add_argument("--allow-backend", action="store_true",
+                         help="Confirm an operator reviewed backend data and schema compatibility")
     args = parser.parse_args()
     actions = (
         "init-env", "check-integrations", "deploy", "renew", "init", "migrate-schema",
-        "preflight", "bootstrap-edge", "render-edge", "verify",
+        "preflight", "bootstrap-edge", "render-edge", "verify", "release",
     ) if args.operation == "setup" else ("plan", "apply")
     if args.action not in actions:
         parser.error(f"{args.operation} requires one of: {', '.join(actions)}")
+    if (args.action == "release") != bool(args.release_action):
+        parser.error("Use standard release with plan, apply, poll, or recover.")
     try:
+        if args.action == "release":
+            if args.stack != "standard":
+                parser.error("This action requires standard Commons")
+            return commons_release.run_release(args, Stack)
         managed = args.action in {"deploy", "renew"}
         if (managed or args.action in ("init-env", "check-integrations")) and args.stack != "standard":
             parser.error("This action requires standard Commons")
