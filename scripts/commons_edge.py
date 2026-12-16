@@ -1,5 +1,7 @@
 """Render and verify the standard Commons edge using the resolved Compose model."""
 
+from http.client import parse_headers
+from io import BytesIO
 import json
 import os
 from pathlib import Path
@@ -168,17 +170,21 @@ def read_health_endpoint(url, resolve=None):
             if response.geturl() != url or response.status != 200:
                 raise ValueError("The health endpoint did not return HTTP 200 at the expected URL.")
             return json.load(response), ",".join(response.headers.get_all("Cache-Control", []))
-    result = subprocess.run(
-        ["curl", "--disable", "--silent", "--show-error", "--noproxy", "*", "--max-time", "10",
-         "--resolve", resolve, "--write-out", "\n%{http_code}\n%header{cache-control}", url],
-        capture_output=True, text=True,
-    )
-    if result.returncode:
-        raise ValueError(f"The local HTTPS check failed: {result.stderr.strip()}")
-    body, status, cache_control = result.stdout.rsplit("\n", 2)
-    if status != "200":
-        raise ValueError(f"The local health endpoint returned HTTP {status}; expected HTTP 200.")
-    return json.loads(body), cache_control
+    with tempfile.NamedTemporaryFile() as headers_file:
+        result = subprocess.run(
+            ["curl", "--disable", "--silent", "--show-error", "--noproxy", "*", "--max-time", "10",
+             "--resolve", resolve, "--dump-header", headers_file.name, "--write-out", "\n%{http_code}", url],
+            capture_output=True, text=True,
+        )
+        if result.returncode:
+            raise ValueError(f"The local HTTPS check failed: {result.stderr.strip()}")
+        body, status = result.stdout.rsplit("\n", 1)
+        if status != "200":
+            raise ValueError(f"The local health endpoint returned HTTP {status}; expected HTTP 200.")
+        # Ignore any informational response and parse all headers from the final response.
+        final_headers = headers_file.read().rstrip(b"\r\n").rsplit(b"\r\n\r\n", 1)[-1]
+    headers = parse_headers(BytesIO(final_headers.partition(b"\r\n")[2]))
+    return json.loads(body), ",".join(headers.get_all("Cache-Control", []))
 
 
 def verify(stack, origin, local_edge=False):
