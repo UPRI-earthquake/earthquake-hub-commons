@@ -59,7 +59,7 @@ HTTPS works through local Nginx, use the local edge check:
 ```
 
 Set `"verify_local_edge": true` in `/etc/ehub/deploy.json` to use the same
-check during deployment and recovery. This mode requires curl 7.84 or newer.
+check during deployment and recovery. This mode requires curl.
 Only the health requests use loopback. The hostname and certificate are
 still validated against the configured HTTPS origin. Check site access
 separately from a DilNet/VPN client.
