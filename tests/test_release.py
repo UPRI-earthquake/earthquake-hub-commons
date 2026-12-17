@@ -1,5 +1,5 @@
 import argparse
-from contextlib import redirect_stdout
+from contextlib import ExitStack, redirect_stdout
 import io
 import json
 from pathlib import Path
@@ -34,7 +34,7 @@ class ReleaseTests(unittest.TestCase):
                                        approve=None, allow_backend=False)
         self.state = self.root / "release-state.json"
         _, self.current, _ = release.read_manifest(json.dumps(manifest(frontend="d")))
-        self.stack = Mock()
+        self.stack = Mock(compose_env={})
         self.stack.services = {name: {"image": image} for name, image in self.current.items()}
         self.get_stack = Mock(return_value=self.stack)
         for target, kwargs in (
@@ -136,6 +136,79 @@ class ReleaseTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "require an operator"):
             self.execute(manifest(backend="e"))
         self.stack.compose_run.assert_not_called()
+
+    def test_resolve_tag_reads_the_index_digest_from_buildx(self):
+        output = json.dumps({"digest": "sha256:" + "a" * 64, "manifests": [{"digest": "sha256:" + "b" * 64}]})
+        result = release.subprocess.CompletedProcess([], 0, output, "")
+        with patch.object(release.subprocess, "run", return_value=result) as run:
+            self.assertEqual(release.resolve_tag(self.stack, "ehub-frontend", "stable"),
+                             manifest()["frontend_image"])
+        self.assertIn("{{json .Manifest}}", run.call_args.args[0])
+
+    def test_tag_mode_defaults_to_both_services_and_polls_backend(self):
+        self.config.pop("channel")
+        self.config.update(tag=":dev", prune_dangling_after_hours=168)
+        _, candidate, _ = release.read_manifest(json.dumps(manifest(backend="e")))
+        updated = Mock(services={name: {"image": image} for name, image in candidate.items()})
+        self.get_stack.side_effect = [self.stack, updated, updated]
+        with ExitStack() as mocks:
+            resolve = mocks.enter_context(patch.object(
+                release, "resolve_tag", side_effect=lambda stack, service, tag: candidate[service]
+            ))
+            mocks.enter_context(patch.object(release.subprocess, "run"))
+            keep = mocks.enter_context(patch.object(release, "keep_rollback_images"))
+            prune = mocks.enter_context(patch.object(release, "prune_dangling"))
+            fetch = mocks.enter_context(patch.object(release, "fetch_manifest"))
+            self.execute_tag()
+        self.assertEqual([call.args[1:] for call in resolve.call_args_list],
+                         [("ehub-frontend", "dev"), ("ehub-backend", "dev")])
+        self.assertEqual(updated.compose_run.call_args_list[0].args,
+                         ("pull", "ehub-frontend", "ehub-backend"))
+        self.assertEqual(updated.compose_run.call_args_list[1].args[-2:], ("ehub-frontend", "ehub-backend"))
+        keep.assert_called_once_with(self.stack, self.current, ["ehub-frontend", "ehub-backend"])
+        prune.assert_called_once_with(self.stack, 168)
+        fetch.assert_not_called()
+
+    def test_tag_mode_skips_disabled_service_and_compose_mutations_in_plan(self):
+        self.config.pop("channel")
+        self.config.update(tag="stable", services=["ehub-frontend"])
+        self.args.release_action = "plan"
+        with patch.object(release, "resolve_tag", return_value=self.current["ehub-frontend"]) as resolve:
+            self.execute_tag()
+        resolve.assert_called_once_with(self.stack, "ehub-frontend", "stable")
+        self.stack.compose_run.assert_not_called()
+
+    def test_tag_mode_failed_pull_preserves_running_pins_and_skips_cleanup(self):
+        self.config.pop("channel")
+        self.config.update(tag="latest", services=["ehub-frontend"], prune_dangling_after_hours=168)
+        _, candidate, _ = release.read_manifest(json.dumps(manifest()))
+        original = self.env.read_bytes()
+        self.stack.compose_run.side_effect = release.subprocess.CalledProcessError(1, "pull")
+        with patch.object(release, "resolve_tag", return_value=candidate["ehub-frontend"]):
+            with patch.object(release, "prune_dangling") as prune, self.assertRaises(release.subprocess.CalledProcessError):
+                self.execute_tag()
+        self.assertEqual(self.env.read_bytes(), original)
+        self.assertFalse(self.state.exists())
+        self.assertEqual(self.stack.compose_run.call_args.args, ("pull", "ehub-frontend"))
+        prune.assert_not_called()
+
+    def test_tag_mode_production_cannot_poll_or_apply_an_unapproved_pair(self):
+        self.config.pop("channel")
+        self.config.update(tag="staging", environment="production")
+        with patch.object(release, "resolve_tag") as resolve:
+            with self.assertRaisesRegex(ValueError, "Use plan and apply in production"):
+                self.execute_tag()
+            resolve.assert_not_called()
+        self.args.release_action = "apply"
+        _, candidate, _ = release.read_manifest(json.dumps(manifest()))
+        with patch.object(release, "resolve_tag", side_effect=lambda stack, service, tag: candidate[service]):
+            with self.assertRaisesRegex(ValueError, "did not match"):
+                self.execute_tag()
+        self.stack.compose_run.assert_not_called()
+
+    def execute_tag(self):
+        with redirect_stdout(io.StringIO()):
+            release.execute(self.args, self.config, self.get_stack)
 
     def test_rewrites_only_managed_block_and_preserves_other_settings(self):
         original = "COMPOSE_PROJECT_NAME=ehub-staging\nEXAMPLE='first\nsecond'\n"

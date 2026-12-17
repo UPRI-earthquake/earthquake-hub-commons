@@ -19,7 +19,7 @@ for `standard init-env`, certificate choices and the one-command
 [GeoServe setup](docs/deployment-runbook.md#geoserve) and
 [station and host checks](docs/deployment-runbook.md#integration-checks-after-startup).
 
-For digest-pinned staging updates and operator-run production releases, use the
+For scheduled tag-based updates, approved release records, and operator-run production releases, use the
 [release deployment runbook](docs/release-deployment.md).
 
 ## Deployment Testing

@@ -1,4 +1,4 @@
-"""Apply approved, digest-pinned Hub image pairs to an initialized Commons stack."""
+"""Update an initialized Commons stack from release records or configured image tags."""
 import fcntl
 from functools import partial
 import hashlib
@@ -24,8 +24,12 @@ BLOCK = re.compile(rf"(?m)^{BEGIN}\n[^\n]*\n[^\n]*\n{END}\n\Z")
 ERRORS = (OSError, ValueError, KeyError, subprocess.SubprocessError, HTTPException)
 
 
+def image_repository(service):
+    return f"ghcr.io/upri-earthquake/earthquake-hub-{service[5:]}"
+
+
 def pinned(service, image):
-    repo = f"ghcr.io/upri-earthquake/earthquake-hub-{service[5:]}"
+    repo = image_repository(service)
     if not isinstance(image, str) or not re.fullmatch(
         re.escape(repo) + r"(?::[A-Za-z0-9._-]+)?@sha256:[a-f0-9]{64}", image
     ):
@@ -74,6 +78,72 @@ def fetch_manifest(channel, branch, token_file):
     if len(raw) > 8192:
         raise ValueError("Release record exceeds 8 KiB.")
     return read_manifest(raw)
+
+
+def tag_settings(config):
+    tag = config["tag"]
+    if not isinstance(tag, str) or not re.fullmatch(r":?[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}", tag):
+        raise ValueError("Use a valid Docker image tag such as staging, dev, latest, or stable.")
+    services = config.get("services", list(IMAGE_VARS))
+    if not isinstance(services, list) or not services or any(
+        not isinstance(service, str) or service not in IMAGE_VARS for service in services
+    ) or len(services) != len(set(services)):
+        raise ValueError("services must list ehub-frontend, ehub-backend, or both without duplicates.")
+    prune_hours = config.get("prune_dangling_after_hours")
+    if prune_hours is not None and (type(prune_hours) is not int or prune_hours < 1):
+        raise ValueError("prune_dangling_after_hours must be a positive integer.")
+    return tag.lstrip(":"), services, prune_hours
+
+
+def resolve_tag(stack, service, tag):
+    repository = image_repository(service)
+    result = subprocess.run(
+        ["docker", "buildx", "imagetools", "inspect", "--format", "{{json .Manifest}}",
+         f"{repository}:{tag}"],
+        env=stack.compose_env, capture_output=True, text=True, timeout=45,
+    )
+    if result.returncode:
+        raise ValueError(f"Could not resolve {repository}:{tag}: {result.stderr.strip()}")
+    digest = json.loads(result.stdout)["digest"]
+    return pinned(service, f"{repository}@{digest}")
+
+
+def tag_release(stack, tag, selected, current, revision):
+    pins = dict(current)
+    for service in selected:
+        pins[service] = resolve_tag(stack, service, tag)
+    if pins["ehub-backend"] != current["ehub-backend"]:
+        subprocess.run(
+            ["bash", ".github/scripts/check-backend-image.sh"],
+            cwd=commons_edge.ROOT, env={**stack.compose_env, "EHUB_BACKEND_IMAGE": pins["ehub-backend"]},
+            check=True, timeout=15,
+        )
+    key = hashlib.sha256(json.dumps(pins, sort_keys=True).encode()).hexdigest()
+    return read_manifest(json.dumps({
+        "release_id": f"tag-{key[:16]}",
+        "commons_revision": revision,
+        "frontend_image": pins["ehub-frontend"],
+        "backend_image": pins["ehub-backend"],
+    }))
+
+
+def keep_rollback_images(stack, current, services):
+    for service in services:
+        subprocess.run(
+            ["docker", "image", "tag", current[service], f"ehub-release-rollback/{service}:previous"],
+            env=stack.compose_env, check=True, timeout=15,
+        )
+
+
+def prune_dangling(stack, hours):
+    # The preceding deployment is already healthy. A cleanup failure needs no rollback.
+    try:
+        subprocess.run(
+            ["docker", "image", "prune", "--force", "--filter", f"until={hours}h"],
+            env=stack.compose_env, check=True, timeout=60,
+        )
+    except (OSError, subprocess.SubprocessError):
+        print("Image cleanup failed after the verified deployment.", flush=True)
 
 
 def atomic_write(path, content):
@@ -166,8 +236,10 @@ def recover(state, path, get_stack, env_file, verify_edge):
 
 def run_release(args, stack_type):
     config = json.loads(args.config.read_text())
-    if not isinstance(config, dict) or not {"environment", "channel", "project", "origin"} <= config.keys():
-        raise ValueError("Host config requires environment, channel, project, and origin.")
+    if not isinstance(config, dict) or not {"environment", "project", "origin"} <= config.keys():
+        raise ValueError("Host config requires environment, project, and origin.")
+    if ("tag" in config) == ("channel" in config):
+        raise ValueError("Set either tag or channel in the host config.")
     # Resolve the local .env without ambient image, Compose, or Docker context overrides.
     env = {key: os.environ[key] for key in ("PATH", "HOME", "DOCKER_CONFIG") if key in os.environ}
     env["DOCKER_HOST"] = "unix:///var/run/docker.sock"
@@ -195,14 +267,22 @@ def run_release(args, stack_type):
 
 
 def execute(args, config, get_stack):
-    channel = config["channel"]
-    if not isinstance(channel, str) or channel not in CHANNELS:
-        raise ValueError("Channel must be staging, latest, or stable.")
-    environment, branch = CHANNELS[channel]
-    if config["environment"] != environment:
-        raise ValueError("The configured channel does not match the host environment.")
-    if args.release_action == "poll" and environment != "staging":
-        raise ValueError("Scheduled deploys are limited to staging. Use plan and apply in production.")
+    environment = config["environment"]
+    tag_mode = "tag" in config
+    prune_hours = None
+    if tag_mode:
+        tag, selected, prune_hours = tag_settings(config)
+        if environment not in ("development", "staging", "production"):
+            raise ValueError("Environment must be development, staging, or production.")
+    else:
+        channel = config["channel"]
+        if not isinstance(channel, str) or channel not in CHANNELS:
+            raise ValueError("Channel must be staging, latest, or stable.")
+        channel_environment, branch = CHANNELS[channel]
+        if environment != channel_environment:
+            raise ValueError("The configured channel does not match the host environment.")
+    if args.release_action == "poll" and environment == "production":
+        raise ValueError("Scheduled deploys are limited to staging and development. Use plan and apply in production.")
     local_edge = config.get("verify_local_edge", False)
     if not isinstance(local_edge, bool):
         raise ValueError("verify_local_edge must be true or false.")
@@ -223,7 +303,6 @@ def execute(args, config, get_stack):
     if args.release_action == "recover":
         print("No pending deployment to recover.")
         return
-    release, candidate, approval = fetch_manifest(channel, branch, config.get("github_token_file"))
     revision = subprocess.check_output(
         ["git", "rev-parse", "HEAD"], cwd=commons_edge.ROOT, text=True
     ).strip()
@@ -231,26 +310,37 @@ def execute(args, config, get_stack):
         ["git", "status", "--porcelain", "--untracked-files=no"], cwd=commons_edge.ROOT, text=True
     ).strip():
         raise ValueError("Use a clean, reviewed Commons checkout before deploying.")
-    if release["commons_revision"] != revision:
-        raise ValueError(f"Release {release['release_id']} requires a different Commons revision.")
     current = {name: pinned(name, stack.services[name]["image"]) for name in IMAGE_VARS}
+    if tag_mode:
+        release, candidate, approval = tag_release(stack, tag, selected, current, revision)
+        source = {"tag": tag}
+        # Keep approvals and failed attempts specific to the configured tag.
+        approval = hashlib.sha256(f"{tag}:{approval}".encode()).hexdigest()
+    else:
+        release, candidate, approval = fetch_manifest(channel, branch, config.get("github_token_file"))
+        source = {"channel": channel}
+        if release["commons_revision"] != revision:
+            raise ValueError(f"Release {release['release_id']} requires a different Commons revision.")
     services = [name for name in IMAGE_VARS if current[name] != candidate[name]]
     check_running(stack, current)
-    print(json.dumps({"channel": channel, **release, "services_to_update": services,
+    print(json.dumps({**source, **release, "services_to_update": services,
                       "approval": approval}, indent=2), flush=True)
     if args.release_action == "plan" or not services:
         return
     if args.release_action == "apply" and args.approve != approval:
         raise ValueError("Approval fingerprint did not match. Run plan and approve the exact release.")
     if state.get("status") == "failed" and state.get("approval") == approval:
-        raise ValueError("This release already failed. Publish a new release ID after addressing the failure.")
-    if "ehub-backend" in services and not (args.release_action == "apply" and args.allow_backend):
+        raise ValueError("This release already failed. Address the failure before selecting a new candidate.")
+    backend_poll = tag_mode and args.release_action == "poll"
+    if "ehub-backend" in services and not (backend_poll or (args.release_action == "apply" and args.allow_backend)):
         raise ValueError("Backend changes require an operator and --allow-backend after compatibility review.")
 
     verify_edge(stack, current)
 
     # Pre-pull with candidate pins without changing the live .env.
     get_stack(candidate).compose_run("pull", *services, timeout=300)
+    if prune_hours is not None:
+        keep_rollback_images(stack, current, services)
     state = {"status": "pending", "scope": scope, "approval": approval, "previous": current,
              "release_id": release["release_id"], "services": services}
     save_state(state_path, state)
@@ -265,6 +355,8 @@ def execute(args, config, get_stack):
     state["status"] = "applied"
     save_state(state_path, state)
     print(f"Applied and verified release {release['release_id']}.", flush=True)
+    if prune_hours is not None:
+        prune_dangling(stack, prune_hours)
 
 
 if __name__ == "__main__":
