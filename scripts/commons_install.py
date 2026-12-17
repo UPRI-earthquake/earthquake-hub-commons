@@ -1,5 +1,7 @@
-"""New-host settings and GeoServe image provisioning for standard Commons."""
+"""New-host settings and provisioning for standard Commons."""
 import os
+from pathlib import Path
+import pwd
 import re
 import secrets
 import subprocess
@@ -68,6 +70,44 @@ def init_env(args):
         tmp.flush()
         os.link(tmp.name, target)
     print("Created private .env. Back it up and review mail, tunnel and storage settings before deploy.")
+
+
+def install_release_timer(args):
+    if os.geteuid() != 0:
+        raise ValueError("Run standard install-release-timer with sudo to install systemd units.")
+    try:
+        account = pwd.getpwnam(args.service_user) if args.service_user else pwd.getpwuid(ROOT.stat().st_uid)
+    except KeyError as error:
+        raise ValueError("Specify an existing deployment account with --service-user.") from error
+    config = args.config.resolve()
+    if not all(re.fullmatch(r"/[a-zA-Z0-9/_.-]+", str(path)) for path in (ROOT, config)):
+        raise ValueError("Use an absolute Commons and release config path with letters, numbers, /, _, ., or -.")
+    if not re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_.-]*", account.pw_name):
+        raise ValueError("Use a deployment account with a systemd-compatible user name.")
+
+    service, timer = "ehub-release.service", "ehub-release.timer"
+    status = subprocess.run(
+        ["systemctl", "show", "--property=ActiveState", "--value", service, timer],
+        capture_output=True, text=True,
+    )
+    if status.returncode and not status.stdout.strip():
+        raise ValueError("Could not contact the systemd system manager.")
+    if {"active", "activating", "reloading", "deactivating"}.intersection(status.stdout.split()):
+        raise ValueError("Stop ehub-release.timer and wait for the current release run before installing units.")
+
+    source = ROOT / "deploy/systemd"
+    with tempfile.TemporaryDirectory(prefix="commons-release-units-") as work:
+        rendered_service = (source / service).read_text().replace(
+            "Type=oneshot\n", f"Type=oneshot\nUser={account.pw_name}\n", 1
+        ).replace("/opt/ehub/commons", str(ROOT)).replace("/etc/ehub/deploy.json", str(config))
+        units = [Path(work) / name for name in (service, timer)]
+        units[0].write_text(rendered_service)
+        units[1].write_bytes((source / timer).read_bytes())
+        subprocess.run(["systemd-analyze", "verify", *units], check=True)
+        subprocess.run(["install", "-m", "0644", *units, "/etc/systemd/system/"], check=True)
+    subprocess.run(["systemctl", "daemon-reload"], check=True)
+    print(f"Installed release units for {account.pw_name}.")
+    print("To enable scheduled updates, run sudo systemctl enable --now ehub-release.timer.")
 
 
 def geoserve_images(stack, inspect):

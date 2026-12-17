@@ -41,14 +41,11 @@ any app container, and verifies the result. Failed activation or health
 verification restores the previous image pins. If the tags move independently,
 the next poll picks up the later change.
 
-After testing an update and a rollback, install the existing
-[systemd service and timer](#install-the-systemd-timer). The supplied
-service runs as root and assumes a root-owned checkout at `/opt/ehub/commons`.
-If the checkout belongs to your deployment user, set `User=` in the service,
-and point `WorkingDirectory` and `ExecStart` at the installed checkout. Give
-that account access to the host config, private state directory, registry
-credentials, and Docker socket. Use the same account for manual runs and
-the service so they share the Commons operation lock.
+Install the [systemd service and timer](#install-the-systemd-timer) using Commons
+setup. Test an update and a rollback before enabling the timer. Give the
+deployment account access to the host config, private state directory, registry
+credentials, and Docker socket. Use the same account for manual runs and the
+service so they share the Commons operation lock.
 
 For coordinated promotions or PostgreSQL migrations, stop
 `ehub-release.timer` before changing the tags and wait for any running
@@ -100,9 +97,8 @@ Confirm DilNet/VPN access, valid TLS, the correct Compose project, and both
 running app images pinned by digest in the host's `.env`. Verify the stack
 with `./scripts/setup-commons.sh standard verify --origin https://staging-earthquake.up.edu.ph`.
 Use an administrator-controlled Commons checkout at the reviewed commit that
-includes the release helper. The commands below assume `/opt/ehub/commons`.
-If Commons is installed elsewhere, adjust both paths in the service unit and run
-the setup commands from the actual checkout. Keep the existing Compose project
+includes the release helper. Run the setup commands from the actual checkout.
+The installer uses that path automatically. Keep the existing Compose project
 and checkout directory for the running stack.
 
 Install the following as `/etc/ehub/deploy.json`. Replace `ehub-staging` with
@@ -117,8 +113,8 @@ the actual Compose project name if it differs.
 }
 ```
 
-Keep `/etc/ehub` administrator-owned with mode `0700` and its config and
-credential files at `0600`. The service uses the local Docker socket and runs
+Keep the deployment account's config directory private with mode `0700`
+and its config and credential files at `0600`. The service uses the local Docker socket and runs
 with Docker administrative access. Run the manual release commands below with
 the same account as the service so they share the Commons operation lock.
 
@@ -149,7 +145,7 @@ From the Commons checkout, inspect the approved record, target services, and
 approval fingerprint.
 
 ```sh
-sudo -H ./scripts/setup-commons.sh standard release plan
+./scripts/setup-commons.sh standard release plan
 ```
 
 The next command replaces any changed app container and may interrupt the
@@ -158,8 +154,8 @@ update pulls and replaces only `ehub-frontend`, then checks the running digests,
 runtime configuration, API readiness, and GeoServe.
 
 ```sh
-sudo -H ./scripts/setup-commons.sh standard release apply --approve <fingerprint>
-sudo -H ./scripts/setup-commons.sh standard release plan
+./scripts/setup-commons.sh standard release apply --approve YOUR_FINGERPRINT
+./scripts/setup-commons.sh standard release plan
 ```
 
 The second plan should show an empty `services_to_update` list. Test events
@@ -169,14 +165,27 @@ and check that the previous pinned frontend becomes healthy again.
 
 ## Install the systemd timer
 
-Enabling the timer authorizes automatic app container updates according to the
-host configuration. Install and enable it after the manual deployment and
-rollback exercise pass.
+Once standard Commons is running, install the updater units through the setup
+command. This writes the host unit files and reloads systemd. Starting or enabling
+the timer requires a separate systemctl command.
 
 ```sh
-sudo install -m 0644 deploy/systemd/ehub-release.service /etc/systemd/system/
-sudo install -m 0644 deploy/systemd/ehub-release.timer /etc/systemd/system/
-sudo systemctl daemon-reload
+sudo ./scripts/setup-commons.sh standard install-release-timer
+```
+
+The service runs as the Commons checkout owner by default. Use
+`--service-user ACCOUNT` to select a different deployment account and
+`--config /path/to/deploy.json` for a different config location. That account
+must be able to manage Docker and read the Compose and release config, and must
+be able to write the rollback state and image pins. If `/etc/ehub` is private
+and root-owned, grant the selected account access or point the service to its
+private config directory. Stop the timer and let any active update finish
+before reinstalling units.
+
+Starting the service can replace app containers according to the host config.
+Run it once, check its journal, and exercise rollback before enabling polling.
+
+```sh
 sudo systemctl start ehub-release.service
 sudo journalctl -u ehub-release.service -n 50 --no-pager
 sudo systemctl enable --now ehub-release.timer
@@ -194,7 +203,7 @@ the file. The helper stores the previous pins and attempt status in
 `/etc/ehub/release-state.json`. A failed deployment restores and verifies the
 previous pair and suppresses repeat attempts for the same approved record.
 If recovery needs an operator, inspect the journal, resolve the failure, and
-run `sudo -H ./scripts/setup-commons.sh standard release recover`.
+run `./scripts/setup-commons.sh standard release recover` as the service account.
 
 ## Use the same command in production after approval
 

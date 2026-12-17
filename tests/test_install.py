@@ -74,6 +74,43 @@ class NewHostTest(unittest.TestCase):
             install.init_env(self.args)
         self.assertFalse((self.root / ".env").exists())
 
+    def test_release_timer_install_renders_owner_and_paths_without_starting(self):
+        shutil.copytree(deploy.ROOT / "deploy/systemd", self.root / "deploy/systemd")
+        config = self.root / "operator-config.json"
+        commands = []
+        rendered = {}
+
+        def run(command, **kwargs):
+            commands.append(tuple(map(str, command)))
+            if command[:2] == ["systemd-analyze", "verify"]:
+                rendered.update({path.name: path.read_text() for path in command[2:]})
+            return subprocess.CompletedProcess(command, 0, "inactive\ninactive\n", "")
+
+        with patch.object(install.os, "geteuid", return_value=0), \
+             patch.object(install.pwd, "getpwuid", return_value=SimpleNamespace(pw_name="siteops")), \
+             patch.object(subprocess, "run", side_effect=run), redirect_stdout(io.StringIO()):
+            install.install_release_timer(SimpleNamespace(config=config, service_user=None))
+
+        service = rendered["ehub-release.service"]
+        self.assertIn("User=siteops\n", service)
+        self.assertIn(f"WorkingDirectory={self.root}\n", service)
+        self.assertIn(f"release poll --config {config}\n", service)
+        self.assertEqual([command[:2] for command in commands],
+                         [("systemctl", "show"), ("systemd-analyze", "verify"),
+                          ("install", "-m"), ("systemctl", "daemon-reload")])
+
+    def test_release_timer_installer_preserves_active_units(self):
+        with patch.object(install.os, "geteuid", return_value=0), \
+             patch.object(install.pwd, "getpwnam", return_value=SimpleNamespace(pw_name="siteops")), \
+             patch.object(subprocess, "run", return_value=SimpleNamespace(
+                 returncode=0, stdout="inactive\nactive\n"
+             )) as run:
+            with self.assertRaisesRegex(ValueError, "Stop ehub-release.timer"):
+                install.install_release_timer(SimpleNamespace(
+                    config=self.root / "operator-config.json", service_user="siteops"
+                ))
+        run.assert_called_once()
+
     def test_geoserve_reuse_and_existing_data_guard(self):
         services = {k: dict(image=v) for k, v in install.GEO_IMAGES.items()}
         stack = SimpleNamespace(services=services)
