@@ -19,8 +19,9 @@ for `standard init-env`, certificate choices and the one-command
 [GeoServe setup](docs/deployment-runbook.md#geoserve) and
 [station and host checks](docs/deployment-runbook.md#integration-checks-after-startup).
 
-For digest-pinned staging updates and operator-run production releases, use the
-[release deployment runbook](docs/release-deployment.md).
+Use `standard install-release-timer` to install the optional systemd updater.
+Enable polling separately after testing the deployment and rollback.
+See the [release deployment runbook](docs/release-deployment.md).
 
 ## Deployment Testing
 Use the [Commons runbook](docs/deployment-runbook.md#first-install-and-normal-startup) to prepare the database and upload directory before starting dep-test or standard Commons.

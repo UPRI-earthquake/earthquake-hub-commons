@@ -241,13 +241,14 @@ def main():
     release = parser.add_argument_group("standard release")
     release.add_argument("release_action", nargs="?", choices=("plan", "apply", "poll", "recover"))
     release.add_argument("--config", type=Path, default=Path("/etc/ehub/deploy.json"))
+    release.add_argument("--service-user", help="Account for install-release-timer (default: checkout owner)")
     release.add_argument("--approve", help="Approval fingerprint from release plan")
     release.add_argument("--allow-backend", action="store_true",
                          help="Confirm an operator reviewed backend data and schema compatibility")
     args = parser.parse_args()
     actions = (
         "init-env", "check-integrations", "deploy", "renew", "init", "migrate-schema",
-        "preflight", "bootstrap-edge", "render-edge", "verify", "release",
+        "preflight", "bootstrap-edge", "render-edge", "verify", "release", "install-release-timer",
     ) if args.operation == "setup" else ("plan", "apply")
     if args.action not in actions:
         parser.error(f"{args.operation} requires one of: {', '.join(actions)}")
@@ -255,7 +256,13 @@ def main():
         parser.error("Use standard release with plan, apply, poll, or recover.")
     if args.local_edge and args.action != "verify":
         parser.error("--local-edge is available with verify")
+    if args.service_user and args.action != "install-release-timer":
+        parser.error("--service-user is available with install-release-timer")
     try:
+        if args.action == "install-release-timer":
+            if args.stack != "standard":
+                parser.error("This action requires standard Commons")
+            return commons_install.install_release_timer(args)
         if args.action == "release":
             if args.stack != "standard":
                 parser.error("This action requires standard Commons")

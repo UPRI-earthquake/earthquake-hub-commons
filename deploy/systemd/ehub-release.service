@@ -1,5 +1,5 @@
 [Unit]
-Description=Check for an approved Earthquake Hub staging release
+Description=Check for an Earthquake Hub application update
 Wants=network-online.target
 After=network-online.target docker.service
 Requires=docker.service
